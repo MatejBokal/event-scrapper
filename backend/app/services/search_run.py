@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session, joinedload
 from app.models import CrawledPage, SearchQuery, SearchResult, SearchRun
 from app.schemas.search_run import CrawledPageRead, SearchRunDetail
 from app.services.poc_bridge import SearchParams, build_queries, ddg_search
+from app.services.run_control import STAGE_SEARCHING, update_progress
 
 
 def _utcnow() -> datetime:
@@ -66,7 +67,19 @@ def persist_raw_hits(db: Session, run_id: uuid.UUID, hits) -> int:
     return len(hits)
 
 
-def execute_search_run(db: Session, run: SearchRun, *, execute_search: bool = True) -> SearchRun:
+def execute_search_run(
+    db: Session,
+    run: SearchRun,
+    *,
+    execute_search: bool = True,
+    finalize: bool = True,
+) -> SearchRun:
+    """Persist queries and (optionally) run the live search.
+
+    ``finalize=False`` is for a pipeline that continues with more stages: on success the
+    run stays ``running`` instead of being marked ``completed`` (pollers would otherwise
+    see a finished run mid-pipeline). Failures are always terminal.
+    """
     params = SearchParams(
         field=run.field,
         region=run.region,
@@ -91,6 +104,8 @@ def execute_search_run(db: Session, run: SearchRun, *, execute_search: bool = Tr
         db.refresh(run)
         return run
 
+    update_progress(db, run, stage=STAGE_SEARCHING, queries_total=len(queries))
+
     errors: list[str] = []
     hit_count = 0
     status = "completed"
@@ -105,10 +120,11 @@ def execute_search_run(db: Session, run: SearchRun, *, execute_search: bool = Tr
         errors.append(str(exc))
         status = "failed"
 
-    run.status = status
+    keep_running = not finalize and status == "completed" and hit_count > 0
+    run.status = "running" if keep_running else status
     run.stats = {"queries_run": len(queries), "search_hits": hit_count}
     run.errors = errors
-    run.finished_at = _utcnow()
+    run.finished_at = None if keep_running else _utcnow()
     db.commit()
     db.refresh(run)
     return run

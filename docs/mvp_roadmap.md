@@ -18,14 +18,14 @@ Phased plan to evolve the **PoC v1.1** into a **production MVP** for Confiva sal
 | PoC Streamlit | Done — standalone in `poc/frontend/` (legacy) |
 | **MVP Streamlit app** | Done — `frontend/` (Find / Review / Manual crawl) |
 | Database | Done — Supabase `nqtocnlrzsgkcetdrebh`, all migrations applied |
-| FastAPI | Done — v0.7.0 (CRUD, search runs, full pipeline, export) |
+| FastAPI | Done — v0.8.0 (CRUD, search runs, full pipeline, export, background runs) |
 | Full pipeline in DB | Done — search + crawl + extract + organizers + evidence |
 | Review / edit UI | Done — filters, detail, verify/reject, export |
 | Crawl block-list | Done — `crawl_blocked` status + Manual crawl page |
 | Auth + RLS (user-scoped) | Not started (Phase 7) |
 | LLM extraction | Not started (Phase 8) |
 | Success benchmark | Deferred |
-| Background `/execute` | Not started — runs synchronously in HTTP request |
+| Background runs | Done — in-process worker, progress polling, cancel, parallel crawl (`wait=true` keeps the old synchronous mode) |
 
 **MVP core workflow works:** run search → review leads → fix bad data → export Excel from DB.
 
@@ -230,7 +230,7 @@ Migration: `20260427120000_crawl_blocked.sql`
 
 | Item | When |
 |------|------|
-| Background job queue for `/execute` | Long runs block HTTP today |
+| Separate worker process (Postgres queue, `FOR UPDATE SKIP LOCKED`) | When the API runs somewhere that restarts, or for scheduled searches — today's in-process worker loses its queue on restart |
 | LLM extraction (Ollama / API) | If regex leaves too many gaps |
 | Custom region UI | When sales needs DACH etc. |
 | Automated tests + CI | Quality gate for releases |
@@ -291,7 +291,7 @@ Phase 8  LLM, tests, jobs      post-MVP
 
 1. **Use it** — run real field/region combos; validate lead quality for Confiva sales.
 2. **Phase 7** — when you need hosted multi-user access.
-3. **Optional polish** — background `/execute`, CI smoke tests, deploy API + Streamlit.
+3. **Optional polish** — CI smoke tests, deploy API + Streamlit.
 
 ---
 

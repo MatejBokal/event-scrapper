@@ -20,12 +20,6 @@ class ApiClient:
         self._timeout = timeout
         self._client = httpx.Client(base_url=self._base, timeout=timeout)
 
-    def _request(self, method: str, path: str, *, timeout: float | None = None, **kwargs) -> httpx.Response:
-        if timeout is not None:
-            with httpx.Client(base_url=self._base, timeout=timeout) as client:
-                return client.request(method, path, **kwargs)
-        return self._client.request(method, path, **kwargs)
-
     def close(self) -> None:
         self._client.close()
 
@@ -71,7 +65,7 @@ class ApiClient:
         response.raise_for_status()
         return response.json()
 
-    def run_full_pipeline(
+    def start_pipeline(
         self,
         *,
         field: str,
@@ -79,8 +73,8 @@ class ApiClient:
         selected_months: list[str],
         max_conferences: int = 10,
         manual_official_url: str = "",
-        pipeline_timeout: float = 900.0,
     ) -> dict[str, Any]:
+        """Queue a full search → crawl → extract run. Returns at once (HTTP 202)."""
         payload = {
             "field": field,
             "region": region,
@@ -91,12 +85,28 @@ class ApiClient:
             "execute_crawl": True,
             "execute_extract": True,
         }
-        response = self._request(
-            "POST",
-            "/api/search-runs",
-            json=payload,
-            timeout=pipeline_timeout,
-        )
+        response = self._client.post("/api/search-runs", json=payload)
+        response.raise_for_status()
+        return response.json()
+
+    def get_run_status(self, run_id: str) -> dict[str, Any]:
+        """Cheap progress poll: status, stats (incl. stage) and errors."""
+        response = self._client.get(f"/api/search-runs/{run_id}/status")
+        response.raise_for_status()
+        return response.json()
+
+    def get_search_run(self, run_id: str) -> dict[str, Any]:
+        response = self._client.get(f"/api/search-runs/{run_id}")
+        response.raise_for_status()
+        return response.json()
+
+    def list_search_runs(self, *, limit: int = 10) -> list[dict[str, Any]]:
+        response = self._client.get("/api/search-runs", params={"limit": limit})
+        response.raise_for_status()
+        return response.json()
+
+    def cancel_run(self, run_id: str) -> dict[str, Any]:
+        response = self._client.post(f"/api/search-runs/{run_id}/cancel")
         response.raise_for_status()
         return response.json()
 

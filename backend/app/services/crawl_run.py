@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import logging
+import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from urllib.parse import urlparse
@@ -8,6 +12,7 @@ from urllib.parse import urlparse
 from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload
 
+from app.config import settings
 from app.models import Conference, CrawledPage, CrawlTarget, SearchResult, SearchRun, SourceEvidence
 from app.services.poc_bridge import (
     CrawlSiteResult,
@@ -24,7 +29,15 @@ from app.services.poc_bridge import (
     is_spam_domain,
     select_sites,
 )
+from app.services.run_control import (
+    STAGE_CRAWLING,
+    cancel_run,
+    is_cancel_requested,
+    update_progress,
+)
 from app.utils import normalize_official_url
+
+logger = logging.getLogger(__name__)
 
 EVIDENCE_SNIPPET_MAX = 500
 
@@ -277,29 +290,73 @@ def _link_targets_to_conference(
         target.conference_id = conference_id
 
 
-def _crawl_and_persist_site(
+def _host(url: str) -> str:
+    return urlparse(url).netloc.lower().removeprefix("www.")
+
+
+@dataclass
+class _CrawlTally:
+    pages: int = 0
+    conferences: int = 0
+    blocked: int = 0
+    skipped: int = 0
+    sites_done: int = 0
+    sites_total: int = 0
+    cancelled: bool = False
+
+
+def _prepare_site(
     db: Session,
     run: SearchRun,
     site: SelectedSite,
     errors: list[str],
     *,
-    force: bool = False,
-) -> tuple[int, int, int, int]:
-    """Returns (pages_crawled, conferences_upserted, sites_blocked, sites_skipped)."""
-    if is_listing_domain(site.url):
-        _persist_crawl_target(db, run.id, site)
-        return 0, 0, 0, 0
+    force: bool,
+) -> str:
+    """Record the crawl target and decide if the site needs a network crawl.
 
-    if not force and _is_crawl_blocked(db, site.url):
-        _persist_crawl_target(db, run.id, site)
-        errors.append(f"Skipped crawl (previously blocked): {site.url}")
-        return 0, 0, 0, 1
-
+    Returns "crawl", "listing" (discovery-only domain) or "blocked" (skipped because an
+    earlier run found it blocking bots; ``force`` overrides, used for the manual URL).
+    """
     _persist_crawl_target(db, run.id, site)
+    if is_listing_domain(site.url):
+        return "listing"
+    if not force and _is_crawl_blocked(db, site.url):
+        errors.append(f"Skipped crawl (previously blocked): {site.url}")
+        return "blocked"
+    return "crawl"
 
-    try:
-        result = crawl_site(site)
-    except Exception as exc:
+
+def _fetch_site(
+    site: SelectedSite,
+    host_lock: threading.Lock,
+    run_id: uuid.UUID,
+) -> tuple[CrawlSiteResult | None, Exception | None]:
+    """Network-only crawl, safe to run in a worker thread (touches no DB session).
+
+    The lock keeps two sites on the same host from being crawled concurrently, so the
+    per-page politeness delay inside ``crawl_site`` still holds per host. Returns
+    ``(None, None)`` without fetching when the run was cancelled before this site started.
+    """
+    with host_lock:
+        if is_cancel_requested(run_id):
+            return None, None
+        try:
+            return crawl_site(site), None
+        except Exception as exc:  # reported per site, never aborts the run
+            return None, exc
+
+
+def _persist_site_result(
+    db: Session,
+    run: SearchRun,
+    site: SelectedSite,
+    result: CrawlSiteResult | None,
+    exc: Exception | None,
+    errors: list[str],
+) -> tuple[int, int, int]:
+    """Store one site's crawl outcome. Returns (pages, conferences_upserted, blocked)."""
+    if exc is not None or result is None:
         errors.append(f"Crawl failed for {site.url}: {exc}")
         blocked = _upsert_crawl_blocked(
             db,
@@ -308,30 +365,125 @@ def _crawl_and_persist_site(
             CrawlSiteResult(block_reason="exception", error_message=str(exc)),
         )
         _link_targets_to_conference(db, run.id, site.url, blocked.id)
-        return 0, 0, 1, 0
+        return 0, 0, 1
 
     if result.blocked:
         blocked = _upsert_crawl_blocked(db, run, site, result)
         _link_targets_to_conference(db, run.id, site.url, blocked.id)
         label = result.http_status or result.block_reason
         errors.append(f"Crawl blocked ({label}): {site.url}")
-        return 0, 0, 1, 0
+        return 0, 0, 1
 
     if not result.pages:
-        return 0, 0, 0, 0
+        return 0, 0, 0
 
     conference = _upsert_conference(db, run, site, result.pages)
     _link_targets_to_conference(db, run.id, site.url, conference.id)
 
-    pages_crawled = 0
     for page in result.pages:
         _persist_crawled_page(db, run.id, conference.id, page)
-        pages_crawled += 1
 
-    return pages_crawled, 1, 0, 0
+    return len(result.pages), 1, 0
 
 
-def execute_crawl_run(db: Session, run: SearchRun) -> SearchRun:
+def _crawl_sites(
+    db: Session,
+    run: SearchRun,
+    sites: list[SelectedSite],
+    errors: list[str],
+    tally: _CrawlTally,
+    *,
+    manual_normalized: str | None,
+    stop_after_first_pages: bool = False,
+) -> None:
+    """Crawl ``sites`` with a small thread pool; all DB work stays on this thread.
+
+    Fetching is the slow, I/O-bound part (page delays + Playwright), so it runs in
+    parallel across sites. Results are persisted here as they complete, and progress is
+    committed after each site so the UI can show it. ``stop_after_first_pages`` ends the
+    pass as soon as one site yields pages (used by the fallback retry pass).
+    """
+    run_id = run.id
+    to_crawl: list[SelectedSite] = []
+    tally.sites_total += len(sites)
+
+    for site in sites:
+        force = False
+        if manual_normalized:
+            try:
+                force = normalize_official_url(site.url) == manual_normalized
+            except ValueError:
+                force = False
+        outcome = _prepare_site(db, run, site, errors, force=force)
+        if outcome == "crawl":
+            to_crawl.append(site)
+        else:
+            tally.sites_done += 1
+            if outcome == "blocked":
+                tally.skipped += 1
+
+    update_progress(
+        db,
+        run,
+        stage=STAGE_CRAWLING,
+        sites_total=tally.sites_total,
+        sites_done=tally.sites_done,
+        pages_crawled=tally.pages,
+    )
+    if not to_crawl:
+        return
+
+    host_locks = {_host(site.url): threading.Lock() for site in to_crawl}
+    workers = max(1, min(settings.crawl_workers, len(to_crawl)))
+
+    # Leaving the `with` block waits for any fetch already in flight (bounded by one
+    # site's crawl); sites that never started are dropped via future.cancel().
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="crawl") as pool:
+        futures = {
+            pool.submit(_fetch_site, site, host_locks[_host(site.url)], run_id): site
+            for site in to_crawl
+        }
+        for future in as_completed(futures):
+            site = futures[future]
+            result, exc = future.result()
+            if result is None and exc is None:  # skipped: cancelled before it started
+                tally.cancelled = True
+                for pending in futures:
+                    pending.cancel()
+                break
+            pages, conferences, blocked = _persist_site_result(db, run, site, result, exc, errors)
+            tally.pages += pages
+            tally.conferences += conferences
+            tally.blocked += blocked
+            tally.sites_done += 1
+            update_progress(
+                db,
+                run,
+                stage=STAGE_CRAWLING,
+                sites_total=tally.sites_total,
+                sites_done=tally.sites_done,
+                pages_crawled=tally.pages,
+            )
+
+            stop = False
+            if is_cancel_requested(run_id):
+                tally.cancelled = True
+                stop = True
+            elif stop_after_first_pages and tally.pages > 0:
+                stop = True
+            if stop:
+                for pending in futures:
+                    pending.cancel()
+                break
+
+
+def execute_crawl_run(db: Session, run: SearchRun, *, finalize: bool = True) -> SearchRun:
+    """Crawl the run's selected sites and persist conferences, pages and evidence.
+
+    ``finalize=False`` is for a pipeline that continues with extraction: when pages were
+    crawled the run stays ``running`` rather than ``completed``. Failure and
+    cancellation are always terminal. Cancellation is checked between sites.
+    """
     run = db.scalar(
         select(SearchRun).where(SearchRun.id == run.id).options(joinedload(SearchRun.results))
     )
@@ -394,11 +546,11 @@ def execute_crawl_run(db: Session, run: SearchRun) -> SearchRun:
         db.refresh(run)
         return run
 
-    pages_crawled = 0
-    conferences_upserted = 0
-    sites_blocked = 0
-    sites_skipped = 0
-    tried_urls: set[str] = set()
+    run_id = run.id
+    if is_cancel_requested(run_id):  # cancelled while listing pages were being resolved
+        run.errors = errors
+        return cancel_run(db, run)
+
     manual_normalized = None
     if manual_site:
         try:
@@ -406,23 +558,11 @@ def execute_crawl_run(db: Session, run: SearchRun) -> SearchRun:
         except ValueError:
             manual_normalized = None
 
-    for site in crawl_targets:
-        tried_urls.add(site.url.rstrip("/"))
-        force = False
-        if manual_normalized:
-            try:
-                force = normalize_official_url(site.url) == manual_normalized
-            except ValueError:
-                force = False
-        crawled, upserted, blocked, skipped = _crawl_and_persist_site(
-            db, run, site, errors, force=force
-        )
-        pages_crawled += crawled
-        conferences_upserted += upserted
-        sites_blocked += blocked
-        sites_skipped += skipped
+    tally = _CrawlTally()
+    tried_urls = {site.url.rstrip("/") for site in crawl_targets}
+    _crawl_sites(db, run, crawl_targets, errors, tally, manual_normalized=manual_normalized)
 
-    if pages_crawled == 0:
+    if tally.pages == 0 and not tally.cancelled:
         retry_targets = [
             site
             for site in _fallback_official_sites(geo_scored, params.max_conferences)
@@ -432,33 +572,39 @@ def execute_crawl_run(db: Session, run: SearchRun) -> SearchRun:
             errors.append(
                 "First crawl pass returned no pages; retrying with alternate non-listing search hits"
             )
-            for site in retry_targets:
-                tried_urls.add(site.url.rstrip("/"))
-                crawled, upserted, blocked, skipped = _crawl_and_persist_site(
-                    db, run, site, errors
-                )
-                pages_crawled += crawled
-                conferences_upserted += upserted
-                sites_blocked += blocked
-                sites_skipped += skipped
-                if pages_crawled > 0:
-                    break
+            _crawl_sites(
+                db,
+                run,
+                retry_targets,
+                errors,
+                tally,
+                manual_normalized=None,
+                stop_after_first_pages=True,
+            )
 
     stats = dict(run.stats or {})
     stats.update(
         {
             "sites_selected": len(crawl_targets),
-            "pages_crawled": pages_crawled,
-            "conferences_upserted": conferences_upserted,
-            "sites_crawl_blocked": sites_blocked,
-            "sites_skipped_blocked": sites_skipped,
+            "pages_crawled": tally.pages,
+            "conferences_upserted": tally.conferences,
+            "sites_crawl_blocked": tally.blocked,
+            "sites_skipped_blocked": tally.skipped,
         }
     )
-
     run.stats = stats
     run.errors = errors
-    run.status = "failed" if pages_crawled == 0 and errors else "completed"
-    run.finished_at = _utcnow()
+
+    if tally.cancelled:
+        return cancel_run(db, run)
+
+    if tally.pages == 0:
+        run.status = "failed" if errors else "completed"  # nothing to extract either way
+    elif finalize:
+        run.status = "completed"
+    else:
+        run.status = "running"  # extraction follows
+    run.finished_at = None if run.status == "running" else _utcnow()
     db.commit()
     db.refresh(run)
     return run

@@ -15,6 +15,7 @@ def main() -> int:
         print("Creating search run with live search...")
         create = client.post(
             "/api/search-runs",
+            params={"wait": "true"},  # run synchronously so the response carries the hits
             json={
                 "field": "Healthcare",
                 "region": "Slovenia",

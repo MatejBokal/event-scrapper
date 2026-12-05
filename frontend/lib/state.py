@@ -10,6 +10,8 @@ def init_state() -> None:
         st.session_state.api = ApiClient()
     if "last_run" not in st.session_state:
         st.session_state.last_run = None
+    if "active_run_id" not in st.session_state:
+        st.session_state.active_run_id = None  # run being followed on Find leads
     if "review_filters" not in st.session_state:
         st.session_state.review_filters = {
             "field": None,

@@ -66,7 +66,7 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
-Requires **Streamlit 1.36+** (sidebar navigation).
+Requires **Streamlit 1.37+** (sidebar navigation, auto-refreshing progress panel).
 
 ---
 
@@ -97,7 +97,7 @@ Open http://localhost:8501
 
 | Page | Purpose |
 |------|---------|
-| **Find leads** | Run full pipeline (search + crawl + extract) |
+| **Find leads** | Start the full pipeline (search + crawl + extract). It runs in the background with live progress and a Cancel button; you can leave the page and come back. |
 | **Review leads** | Filter, open, edit contacts, verify/reject |
 | **Manual crawl** | Sites that blocked auto-crawl (403, etc.) |
 | **Conference detail** | Opens from any list — breadcrumbs + back button |
@@ -125,6 +125,8 @@ Open http://localhost:8501
 ```
 
 Or on an existing run: `POST /api/search-runs/{id}/execute`
+
+Both return **202** immediately and run in the background — one run at a time, extra runs wait in the queue. Follow progress with `GET /api/search-runs/{id}/status` (`status` plus `stats.stage`, `sites_done/sites_total`, `pages_crawled`) and stop a run with `POST /api/search-runs/{id}/cancel`. Add `?wait=true` to run synchronously and get the finished run in the response instead. See [backend/README.md](backend/README.md#background-runs).
 
 **Smoke test:**
 
@@ -178,7 +180,7 @@ python scripts/smoke_test_review.py
 ## Project layout
 
 ```text
-backend/          FastAPI v0.7 — pipeline services + CRUD + export
+backend/          FastAPI v0.8 — pipeline services, background runs, CRUD, export
 frontend/         Streamlit app (search, review, manual crawl)
   pages/            Multipage UI
   lib/              Nav, sidebar, shared state
@@ -197,6 +199,7 @@ docs/             Specs and roadmap
 |---------|-----|
 | `.venv\Scripts\activate` fails on Windows | Use `.\.venv\Scripts\Activate.ps1` after `python -m venv .venv` |
 | Port 8001 in use | Stop other process or set `API_PORT` in `.env` |
+| Run says "Interrupted: the API restarted…" | Background runs live in the API process; restarting it (including `--reload` on a code change) stops the run. Start it again from **Find leads**. |
 | `DATABASE_URL` / 401 | Check Supabase password in `.env` |
 | Empty review list | Run **Find leads** or `smoke_test_execute.py` |
 | Crawl 403 / 0 pages | Check **Manual crawl**; add contact manually; use **Retry auto-crawl** if site may work later |

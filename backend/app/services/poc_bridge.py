@@ -17,7 +17,13 @@ from backend.extractor import extract_emails_from_pages  # noqa: E402
 from backend.geo_filter import apply_geo_scoring  # noqa: E402
 from backend.lead_ranker import build_leads, classify_contact_quality  # noqa: E402
 from backend.listing_discovery import expand_sites_via_listings  # noqa: E402
-from backend.models import CrawledPage, CrawlSiteResult, SelectedSite  # noqa: E402
+from backend.models import (  # noqa: E402
+    CrawledPage,
+    CrawlSiteResult,
+    SearchHit,
+    SearchParams,
+    SelectedSite,
+)
 from backend.query_builder import build_queries  # noqa: E402
 from backend.search_ddg import search_queries as ddg_search  # noqa: E402
 from backend.url_scorer import select_sites  # noqa: E402

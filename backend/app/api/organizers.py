@@ -8,6 +8,7 @@ from app.api.conferences import _add_evidence, _get_conference_or_404
 from app.database import get_db
 from app.models import Organizer, SourceEvidence
 from app.schemas.conference import EvidenceCreate, EvidenceRead, OrganizerCreate, OrganizerRead, OrganizerUpdate
+from app.services.extract_run import MANUAL_METHOD
 
 router = APIRouter(prefix="/organizers", tags=["organizers"])
 
@@ -80,12 +81,21 @@ def update_organizer(
             )
         ).all():
             existing.is_primary_lead = False
+        # Write the demotion first. Without this flush the ORM may emit the promotion
+        # before the demotion (it orders by primary key) and trip the partial unique
+        # index idx_organizers_primary_lead_per_run, which covers extracted rows.
+        db.flush()
 
     if "email" in data and data["email"] is not None:
         data["email"] = data["email"].strip().lower()
 
     for key, value in data.items():
         setattr(organizer, key, value)
+
+    # A human has touched this row: mark it so re-running extraction on the same
+    # search run keeps it instead of deleting and regenerating it.
+    if "extraction_method" not in data:
+        organizer.extraction_method = MANUAL_METHOD
 
     db.commit()
     db.refresh(organizer)

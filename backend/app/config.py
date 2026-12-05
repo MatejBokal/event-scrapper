@@ -16,6 +16,9 @@ class Settings(BaseSettings):
     database_url: str = Field(validation_alias="DATABASE_URL")
     api_host: str = Field(default="127.0.0.1", validation_alias="API_HOST")
     api_port: int = Field(default=8001, validation_alias="API_PORT")
+    # Sites crawled in parallel within one run. Each worker may launch its own headless
+    # Chromium (a few hundred MB), so keep this small.
+    crawl_workers: int = Field(default=3, ge=1, le=8, validation_alias="CRAWL_WORKERS")
 
 
 settings = Settings()

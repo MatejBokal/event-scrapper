@@ -3,7 +3,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.models import Conference, CrawledPage, Organizer, SearchRun, SourceEvidence
@@ -22,9 +22,54 @@ from app.utils import normalize_official_url
 
 EVIDENCE_SNIPPET_MAX = 500
 
+# Organizers a human created or edited carry this extraction_method (the organizer
+# PATCH endpoint sets it). Re-extraction never deletes or overwrites them.
+MANUAL_METHOD = "manual"
+
+# Conference statuses the pipeline may overwrite. Anything else (verified, rejected,
+# needs_review, crawl_blocked) is a reviewer decision and must survive re-extraction.
+PIPELINE_STATUSES = ("discovered", "official_site_found", "crawled", "extracted")
+
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _clear_machine_organizers(
+    db: Session,
+    run: SearchRun,
+) -> dict[tuple[uuid.UUID, str], Organizer]:
+    """Remove this run's machine-extracted organizers and their evidence.
+
+    Manually created or edited organizers are kept and returned, keyed by
+    (conference_id, email). Evidence is deleted before the organizers: the FK is
+    ON DELETE SET NULL, so deleting organizers first would orphan the evidence rows
+    instead of removing them (and leave duplicates behind on every re-extract).
+    """
+    kept: dict[tuple[uuid.UUID, str], Organizer] = {}
+    stale_ids: list[uuid.UUID] = []
+
+    for organizer in db.scalars(select(Organizer).where(Organizer.search_run_id == run.id)).all():
+        if organizer.extraction_method == MANUAL_METHOD:
+            kept[(organizer.conference_id, organizer.email.strip().lower())] = organizer
+        else:
+            stale_ids.append(organizer.id)
+
+    # Also sweeps evidence orphaned by earlier re-extracts (organizer_id already NULL).
+    orphaned_or_stale = SourceEvidence.organizer_id.is_(None)
+    if stale_ids:
+        orphaned_or_stale = or_(orphaned_or_stale, SourceEvidence.organizer_id.in_(stale_ids))
+    db.execute(
+        delete(SourceEvidence).where(
+            SourceEvidence.search_run_id == run.id,
+            SourceEvidence.evidence_type == "email_extraction",
+            orphaned_or_stale,
+        )
+    )
+    if stale_ids:
+        db.execute(delete(Organizer).where(Organizer.id.in_(stale_ids)))
+
+    return kept
 
 
 def _db_page_to_poc(page: CrawledPage, conference_url: str) -> PocCrawledPage:
@@ -116,7 +161,12 @@ def execute_extract_run(db: Session, run: SearchRun) -> SearchRun:
     db.commit()
     db.refresh(run)
 
-    db.execute(delete(Organizer).where(Organizer.search_run_id == run.id))
+    kept_organizers = _clear_machine_organizers(db, run)
+    conferences_with_kept_primary = {
+        conference_id
+        for (conference_id, _email), organizer in kept_organizers.items()
+        if organizer.is_primary_lead
+    }
 
     pages_by_conference: dict[uuid.UUID, list[CrawledPage]] = {}
     for page in pages:
@@ -147,6 +197,10 @@ def execute_extract_run(db: Session, run: SearchRun) -> SearchRun:
         all_contacts.extend(contacts)
 
         for contact in contacts:
+            key = (conference_id, contact.email.strip().lower())
+            if key in kept_organizers:
+                continue  # a human-curated row already covers this email
+
             quality = classify_contact_quality(
                 contact.email,
                 contact.evidence_snippet,
@@ -161,7 +215,7 @@ def execute_extract_run(db: Session, run: SearchRun) -> SearchRun:
                 is_primary=False,
             )
             _persist_organizer_evidence(db, run, conference, organizer, contact)
-            organizers_by_key[(conference_id, contact.email.strip().lower())] = organizer
+            organizers_by_key[key] = organizer
 
     leads = build_leads(all_contacts, params)
     leads_persisted = 0
@@ -179,6 +233,11 @@ def execute_extract_run(db: Session, run: SearchRun) -> SearchRun:
         if conference is None:
             continue
 
+        # A reviewer already picked the primary lead for this conference in this run;
+        # a second primary would also violate idx_organizers_primary_lead_per_run.
+        if conference.id in conferences_with_kept_primary:
+            continue
+
         organizer = organizers_by_key.get((conference.id, lead.organizer_email.strip().lower()))
         if organizer is None:
             continue
@@ -188,7 +247,8 @@ def execute_extract_run(db: Session, run: SearchRun) -> SearchRun:
         organizer.role = lead.organizer_role
         organizer.contact_quality = lead.contact_quality
         organizer.confidence_score = lead.confidence
-        conference.status = "extracted"
+        if conference.status in PIPELINE_STATUSES:
+            conference.status = "extracted"
         conference.confidence_score = lead.confidence
         if lead.conference_name:
             conference.name = lead.conference_name
@@ -200,6 +260,7 @@ def execute_extract_run(db: Session, run: SearchRun) -> SearchRun:
             "emails_found": len(all_contacts),
             "leads_found": len(leads),
             "primary_leads_persisted": leads_persisted,
+            "manual_organizers_kept": len(kept_organizers),
         }
     )
 

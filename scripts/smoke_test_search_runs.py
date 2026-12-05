@@ -38,6 +38,7 @@ def main() -> int:
         print("Running live search (execute_search=true)...")
         live = client.post(
             "/api/search-runs",
+            params={"wait": "true"},  # run synchronously so the response carries the hits
             json={
                 "field": "Healthcare",
                 "region": "Slovenia",
