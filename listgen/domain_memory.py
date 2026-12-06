@@ -56,6 +56,7 @@ class DomainMemory:
         self.denylist_path = denylist_path
         self.crawled_hosts: set[str] = set()
         self.denied_hosts: set[str] = set()
+        self.prior_hosts: set[str] = set()
         self._load_denylist()
 
     def _load_denylist(self) -> None:
@@ -94,6 +95,37 @@ class DomainMemory:
         host = registrable_host(url)
         return bool(host) and host in self.crawled_hosts
 
+    def remember_prior_url(self, url: str) -> None:
+        """Skip this host because an earlier run already exported it.
+
+        Listing and ticket domains stay crawlable: one old gateway URL should
+        not block every future event on that site.
+        """
+        from backend.domains import is_gateway_domain
+
+        if not url or is_gateway_domain(url):
+            return
+        host = registrable_host(url)
+        if host:
+            self.prior_hosts.add(host)
+
+    def remember_prior_rows(
+        self,
+        conferences: list[dict[str, Any]],
+        leads: list[dict[str, Any]],
+    ) -> int:
+        before = len(self.prior_hosts)
+        for row in (*conferences, *leads):
+            for field in ("conference_url", "source_url"):
+                raw = row.get(field)
+                if not raw:
+                    continue
+                for part in str(raw).split(";"):
+                    part = part.strip()
+                    if part:
+                        self.remember_prior_url(part)
+        return len(self.prior_hosts) - before
+
     def should_skip(self, url: str) -> str | None:
         """Return skip reason code, or None if the URL may be crawled."""
         host = registrable_host(url)
@@ -101,6 +133,8 @@ class DomainMemory:
             return None
         if host in self.denied_hosts:
             return "denylisted_domain"
+        if host in self.prior_hosts:
+            return "prior_run"
         if host in self.crawled_hosts:
             return "domain_already_crawled"
         if looks_like_mill_or_listing(url):

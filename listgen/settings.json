@@ -1,5 +1,27 @@
 {
   "countries": ["Germany"],
+  "cities": [
+    "Berlin",
+    "Hamburg",
+    "Munich",
+    "Cologne",
+    "Frankfurt",
+    "Stuttgart",
+    "Düsseldorf",
+    "Leipzig",
+    "Dortmund",
+    "Essen",
+    "Bremen",
+    "Dresden",
+    "Hanover",
+    "Nuremberg",
+    "Duisburg",
+    "Bochum",
+    "Wuppertal",
+    "Bielefeld",
+    "Bonn",
+    "Münster"
+  ],
   "fields": [
     "Healthcare",
     "Pharmaceuticals",
@@ -14,10 +36,18 @@
     "Engineering"
   ],
   "months": [
-    "2026-09",
-    "2026-10",
-    "2026-11",
-    "2026-12"
+    "2027-01",
+    "2027-02",
+    "2027-03",
+    "2027-04",
+    "2027-05",
+    "2027-06",
+    "2027-07",
+    "2027-08",
+    "2027-09",
+    "2027-10",
+    "2027-11",
+    "2027-12"
   ],
   "months_mode": "per_task",
   "run_mode": "full",
@@ -59,6 +89,7 @@
     "test_links_deduped_file": "listgen/output/test_links_deduped.csv"
   },
   "resume": true,
+  "use_prior_results": true,
   "test_run": {
     "enabled": false,
     "city": "Berlin"

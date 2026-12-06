@@ -134,6 +134,8 @@ class ResultDedupIndex:
     def __init__(self) -> None:
         self._conference_keys: set[str] = set()
         self._lead_keys: set[tuple[str, ...]] = set()
+        self._prior_conference_keys: set[str] = set()
+        self._prior_lead_keys: set[tuple[str, ...]] = set()
 
     @classmethod
     def from_jsonl_rows(
@@ -152,13 +154,54 @@ class ResultDedupIndex:
                 index._lead_keys.add(key)
         return index
 
+    def ingest(
+        self,
+        conferences: list[dict[str, Any]],
+        leads: list[dict[str, Any]],
+        *,
+        prior: bool = False,
+    ) -> tuple[int, int]:
+        """Record keys. Prior keys are excluded from later exports and from counts."""
+        added_conferences = 0
+        added_leads = 0
+        for row in conferences:
+            key = conference_dedup_key(row)
+            if not key or key in self._conference_keys:
+                continue
+            self._conference_keys.add(key)
+            if prior:
+                self._prior_conference_keys.add(key)
+            added_conferences += 1
+        for row in leads:
+            key = lead_dedup_key(row)
+            if key in (("email", ""), ("person", "", "")) or key in self._lead_keys:
+                continue
+            self._lead_keys.add(key)
+            if prior:
+                self._prior_lead_keys.add(key)
+            added_leads += 1
+        return added_conferences, added_leads
+
+    def absorb(self, other: ResultDedupIndex) -> None:
+        """Merge keys from another index without marking them as prior-run."""
+        self._conference_keys |= other._conference_keys
+        self._lead_keys |= other._lead_keys
+
     @property
     def conference_count(self) -> int:
-        return len(self._conference_keys)
+        return len(self._conference_keys - self._prior_conference_keys)
 
     @property
     def lead_count(self) -> int:
-        return len(self._lead_keys)
+        return len(self._lead_keys - self._prior_lead_keys)
+
+    @property
+    def prior_conference_count(self) -> int:
+        return len(self._prior_conference_keys)
+
+    @property
+    def prior_lead_count(self) -> int:
+        return len(self._prior_lead_keys)
 
     def filter_new_conferences(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         merged_batch = dedupe_conferences(rows)

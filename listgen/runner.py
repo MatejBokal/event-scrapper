@@ -18,7 +18,12 @@ from backend.models import LeadResult, PipelineResult, SearchParams
 from backend.pipeline import run_crawl_phase, run_discovery
 from backend.url_prefilter import classify_hopeless_url
 
-from listgen.country_data import get_cities, get_city_allowlist, get_event_keywords, get_region_profile_for_country
+from listgen.country_data import (
+    get_city_allowlist,
+    get_event_keywords,
+    get_region_profile_for_country,
+    get_search_cities,
+)
 from listgen.domain_memory import DomainMemory, looks_like_mill_or_listing
 from listgen.skip_log import SkipLog, resolve_skip_log_path
 from listgen.crawl_journal import (
@@ -33,6 +38,7 @@ from listgen.crawl_journal import (
     write_crawl_queue,
 )
 from listgen.export import write_workbook
+from listgen.prior_results import PriorExports, load_prior_exports
 from listgen.links_export import (
     TaskContext,
     append_links_csv,
@@ -187,6 +193,23 @@ def _domain_memory_from_settings(
     memory.load_state(state.get("domain_memory"))
     memory.hydrate_from_completed_urls(state.get("crawl_completed_urls") or [])
     return memory
+
+
+def _use_prior_results(settings: dict[str, Any]) -> bool:
+    if "use_prior_results" not in settings:
+        return True
+    return bool(settings.get("use_prior_results"))
+
+
+def _load_prior_exports(settings: dict[str, Any], output_path: Path) -> PriorExports:
+    if not _use_prior_results(settings):
+        return PriorExports()
+    countries = settings.get("countries") if isinstance(settings.get("countries"), list) else []
+    return load_prior_exports(
+        output_path.parent,
+        exclude_names={output_path.name},
+        countries=countries,
+    )
 
 
 def _persist_domain_memory(state: dict[str, Any], memory: DomainMemory) -> None:
@@ -502,11 +525,28 @@ def _build_tasks(
 ) -> list[tuple[str, str, str, tuple[str, ...], str]]:
     tasks: list[tuple[str, str, str, tuple[str, ...], str]] = []
     for country in settings["countries"]:
-        for city in get_cities(country, test_run=test_run, test_city=test_city):
+        for city in get_search_cities(
+            country,
+            settings,
+            test_run=test_run,
+            test_city=test_city,
+        ):
             for field in settings["fields"]:
                 for selected_months, months_label in month_batches(settings):
                     tasks.append((country, city, field, selected_months, months_label))
     return tasks
+
+
+def _months_for_target(target: Any) -> tuple[str, ...]:
+    """Union of searched months across every task that found this URL."""
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for ctx in getattr(target, "tasks", []) or []:
+        for month in ctx.selected_months:
+            if month not in seen:
+                seen.add(month)
+                ordered.append(month)
+    return tuple(ordered)
 
 
 def _build_task_contexts(
@@ -605,13 +645,27 @@ def run_bulk(
     crawl_cfg = settings.get("crawl", {}) if isinstance(settings.get("crawl"), dict) else {}
     one_url_per_domain = bool(crawl_cfg.get("one_url_per_domain", True))
     domain_memory = _domain_memory_from_settings(settings, LISTGEN_ROOT.parent, state)
+    prior_exports = _load_prior_exports(settings, output_path)
+    prior_hosts = domain_memory.remember_prior_rows(
+        prior_exports.conferences,
+        prior_exports.leads,
+    )
     _persist_domain_memory(state, domain_memory)
     print(
         f"Domain memory: {len(domain_memory.crawled_hosts)} crawled hosts, "
-        f"{len(domain_memory.denied_hosts)} denylisted "
+        f"{len(domain_memory.denied_hosts)} denylisted, "
+        f"{len(domain_memory.prior_hosts)} prior-run hosts "
         f"(one_url_per_domain={one_url_per_domain})",
         flush=True,
     )
+    if prior_exports.files:
+        print(
+            f"Prior results for {', '.join(settings.get('countries') or [])}: "
+            f"{len(prior_exports.files)} workbooks, "
+            f"{prior_hosts} new domains, {prior_exports.lead_email_count} lead emails "
+            f"excluded from crawl and export",
+            flush=True,
+        )
     skip_log = SkipLog(
         resolve_skip_log_path(settings, LISTGEN_ROOT.parent, run_stamp=run_stamp or ""),
         run_id=run_stamp or "",
@@ -736,12 +790,12 @@ def run_bulk(
         print(f"Raw links: {links_path}", flush=True)
         return deduped_path
 
-    result_dedup: ResultDedupIndex | None = None
+    result_dedup = ResultDedupIndex()
 
     # --- Phase 2: global deduplicated crawl ---
     if crawl_resume is not None:
         print("Loading result dedup index...", flush=True)
-        result_dedup = load_result_dedup_index(journal_paths)
+        result_dedup.absorb(load_result_dedup_index(journal_paths))
         done_keys = crawl_resume.done_keys
         conf_total = result_dedup.conference_count
         lead_total = result_dedup.lead_count
@@ -763,6 +817,21 @@ def run_bulk(
         )
         crawl_iter = crawl_queue
         crawl_total = len(crawl_queue)
+
+    if prior_exports.conferences or prior_exports.leads:
+        prior_conf, prior_leads = result_dedup.ingest(
+            prior_exports.conferences,
+            prior_exports.leads,
+            prior=True,
+        )
+        print(
+            f"Prior-run export dedupe: {prior_conf} conference domains, "
+            f"{prior_leads} leads",
+            flush=True,
+        )
+        if crawl_resume is not None:
+            conf_total = result_dedup.conference_count
+            lead_total = result_dedup.lead_count
 
     for index, target in enumerate(crawl_iter, start=1):
         if crawl_resume is None and target.url_key in crawl_done_urls:
@@ -845,7 +914,7 @@ def run_bulk(
             params = SearchParams(
                 field=task.field,
                 region=task.region_name,
-                selected_months=task.selected_months,
+                selected_months=_months_for_target(target),
                 contact_type=contact_type,
                 max_conferences=max_conferences,
                 target_city=task.city,
@@ -898,7 +967,7 @@ def run_bulk(
             params = SearchParams(
                 field=task.field,
                 region=task.region_name,
-                selected_months=task.selected_months,
+                selected_months=_months_for_target(target),
                 contact_type=contact_type,
                 max_conferences=max_conferences,
                 target_city=task.city,
@@ -955,7 +1024,11 @@ def run_bulk(
             for page in crawl_result.crawled_pages
             if page.conference_url.rstrip("/") == site_key
         ] or list(crawl_result.crawled_pages)
-        presence = assess_event_presence(site_pages, get_city_allowlist(task.country))
+        presence = assess_event_presence(
+            site_pages,
+            get_city_allowlist(task.country),
+            selected_months=_months_for_target(target),
+        )
         if not presence.passes:
             print(
                 f"  skip export — needs page date + city ({presence.reason})",
@@ -1025,7 +1098,7 @@ def run_bulk(
                     field=task_ctx.field,
                     months_label=task_ctx.months_label,
                 )
-                if not row.get("event_date"):
+                if event_date_label:
                     row["event_date"] = event_date_label
                 if not row.get("location"):
                     row["location"] = venue_city
@@ -1053,14 +1126,14 @@ def run_bulk(
             if index % workbook_every == 0:
                 write_workbook_from_journal(journal_paths, output_path)
         else:
-            prev_conf = len(state.get("conferences", []))
-            prev_lead = len(state.get("leads", []))
+            conf_rows = result_dedup.filter_new_conferences(conf_rows)
+            lead_rows = result_dedup.filter_new_leads(lead_rows)
             state["conferences"] = merge_conferences(state.get("conferences", []), conf_rows)
             state["leads"] = merge_leads(state.get("leads", []), lead_rows)
-            conf_total = len(state["conferences"])
-            lead_total = len(state["leads"])
-            added_conf = conf_total - prev_conf
-            added_lead = lead_total - prev_lead
+            conf_total = result_dedup.conference_count
+            lead_total = result_dedup.lead_count
+            added_conf = len(conf_rows)
+            added_lead = len(lead_rows)
 
             crawl_done_urls.add(target.url_key)
             state["crawl_completed_urls"] = sorted(crawl_done_urls)

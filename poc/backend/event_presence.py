@@ -338,9 +338,56 @@ def _combined_page_text(pages: list[CrawledPage]) -> str:
     return "\n".join(_page_corpus(page) for page in pages)
 
 
+def choose_event_date(
+    dates: list[date],
+    selected_months: Iterable[str] | None = None,
+    *,
+    preferred: list[date] | None = None,
+) -> tuple[date | None, str]:
+    """Pick the event date, optionally restricted to searched months.
+
+    With selected months, a structured date (JSON-LD) inside those months wins,
+    then any other date in those months, then the same order for the target
+    year. Dates outside that year are rejected. With no month filter, the
+    earliest parsed date is kept.
+    """
+    months = {str(month).strip() for month in (selected_months or []) if str(month).strip()}
+    preferred_dates = list(preferred or [])
+    all_dates = list(dates)
+    if not months:
+        pool = all_dates or preferred_dates
+        if not pool:
+            return None, "missing_date"
+        return min(pool), ""
+
+    years: set[int] = set()
+    for month in months:
+        year_text = month.split("-", 1)[0]
+        if year_text.isdigit():
+            years.add(int(year_text))
+
+    def _earliest(pool: list[date], *, in_month: bool) -> date | None:
+        if in_month:
+            hits = [value for value in pool if value.strftime("%Y-%m") in months]
+        else:
+            hits = [value for value in pool if value.year in years]
+        return min(hits) if hits else None
+
+    for in_month in (True, False):
+        for pool in (preferred_dates, all_dates):
+            chosen = _earliest(pool, in_month=in_month)
+            if chosen is not None:
+                return chosen, ""
+
+    if preferred_dates or all_dates:
+        return None, "outside_target_months"
+    return None, "missing_date"
+
+
 def assess_event_presence(
     pages: list[CrawledPage],
     city_allowlist: Iterable[str],
+    selected_months: Iterable[str] | None = None,
 ) -> EventPresence:
     """Scan every crawled page of the site for date, city, and optional hour."""
     allowlist = [c for c in city_allowlist if c and str(c).strip()]
@@ -348,12 +395,14 @@ def assess_event_presence(
         return EventPresence(None, None, "no_pages", has_time=False)
 
     dates: list[date] = []
+    preferred_dates: list[date] = []
     json_ld_locations: list[str] = []
     has_time = False
 
     for page in pages:
         page_dates, page_locs, page_has_time = extract_from_json_ld(page.html or "")
         dates.extend(page_dates)
+        preferred_dates.extend(page_dates)
         json_ld_locations.extend(page_locs)
         has_time = has_time or page_has_time
 
@@ -361,7 +410,11 @@ def assess_event_presence(
         dates.extend(extract_dates_from_text(corpus))
         has_time = has_time or extract_times_from_text(corpus)
 
-    event_date = min(dates) if dates else None
+    event_date, date_reason = choose_event_date(
+        dates,
+        selected_months,
+        preferred=preferred_dates,
+    )
 
     combined = _combined_page_text(pages)
     if json_ld_locations:
@@ -370,9 +423,10 @@ def assess_event_presence(
     matched_city = match_city_allowlist(combined, allowlist) if allowlist else None
 
     if event_date is None and matched_city is None:
-        return EventPresence(None, None, "missing_date_and_city", has_time=has_time)
+        reason = date_reason if date_reason == "outside_target_months" else "missing_date_and_city"
+        return EventPresence(None, None, reason, has_time=has_time)
     if event_date is None:
-        return EventPresence(None, matched_city, "missing_date", has_time=has_time)
+        return EventPresence(None, matched_city, date_reason or "missing_date", has_time=has_time)
     if matched_city is None:
         return EventPresence(event_date, None, "missing_city", has_time=has_time)
     return EventPresence(event_date, matched_city, "ok", has_time=has_time)

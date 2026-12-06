@@ -31,6 +31,31 @@ def get_country_entry(country_name: str) -> dict[str, Any]:
     return data[country_name]
 
 
+def get_search_cities(
+    country_name: str,
+    settings: dict[str, Any] | None = None,
+    *,
+    test_run: bool = False,
+    test_city: str = "",
+) -> list[str]:
+    """Cities used for search fanout. ``settings['cities']`` narrows the country list."""
+    cities = get_cities(country_name, test_run=test_run, test_city=test_city)
+    if test_run:
+        return cities
+    raw = (settings or {}).get("cities")
+    if not isinstance(raw, list) or not raw:
+        return cities
+    selected = [str(city).strip() for city in raw if str(city).strip()]
+    known = set(cities)
+    unknown = [city for city in selected if city not in known]
+    if unknown:
+        raise ValueError(
+            f"Unknown search cities for {country_name}: {', '.join(unknown)}. "
+            f"Known: {', '.join(cities)}"
+        )
+    return selected
+
+
 def get_cities(country_name: str, *, test_run: bool = False, test_city: str = "") -> list[str]:
     entry = get_country_entry(country_name)
     all_cities = list(entry.get("cities", []))

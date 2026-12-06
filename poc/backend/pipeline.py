@@ -476,7 +476,11 @@ def run_crawl_phase(
             all_crawled_pages.extend(pages)
             result.stats.pages_crawled += len(pages)
 
-            presence = assess_event_presence(pages, city_allowlist)
+            presence = assess_event_presence(
+                pages,
+                city_allowlist,
+                selected_months=params.selected_months,
+            )
             if not presence.passes:
                 log.info(
                     "Skipping %s — event presence failed (%s)",

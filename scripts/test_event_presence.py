@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT / "poc"))
 
 from backend.event_presence import (  # noqa: E402
     assess_event_presence,
+    choose_event_date,
     extract_dates_from_text,
     extract_from_json_ld,
     extract_times_from_text,
@@ -134,6 +135,69 @@ class EventPresenceTests(unittest.TestCase):
         self.assertEqual(presence.event_date, date(2026, 9, 14))
         self.assertEqual(presence.matched_city, "Zurich")
         self.assertTrue(presence.has_time)
+
+    def test_selected_months_prefer_target_over_earlier_date(self) -> None:
+        allow = ["Munich", "Berlin"]
+        pages = [
+            CrawledPage(
+                url="https://example.com/conf",
+                title="BIO-Europe",
+                page_type="home",
+                extracted_text=(
+                    "Updated 8 June 2026. BIO-Europe takes place on 12 November 2027 in Munich."
+                ),
+                conference_url="https://example.com/conf",
+                html="",
+            )
+        ]
+        presence = assess_event_presence(pages, allow, selected_months=("2027-11",))
+        self.assertTrue(presence.passes)
+        self.assertEqual(presence.event_date, date(2027, 11, 12))
+
+    def test_date_outside_target_year_is_rejected(self) -> None:
+        allow = ["Berlin"]
+        pages = [
+            CrawledPage(
+                url="https://example.com/old",
+                title="Old summit",
+                page_type="home",
+                extracted_text="The summit was on 20 October 2026 in Berlin.",
+                conference_url="https://example.com/old",
+                html="",
+            )
+        ]
+        presence = assess_event_presence(pages, allow, selected_months=("2027-01",))
+        self.assertFalse(presence.passes)
+        self.assertEqual(presence.reason, "outside_target_months")
+
+    def test_same_year_date_is_kept_when_month_misses(self) -> None:
+        chosen, reason = choose_event_date(
+            [date(2027, 3, 4), date(2026, 6, 8)],
+            ("2027-01",),
+        )
+        self.assertEqual(chosen, date(2027, 3, 4))
+        self.assertEqual(reason, "")
+
+    def test_json_ld_date_beats_earlier_text_date_in_range(self) -> None:
+        html = """
+        <html><head>
+        <script type="application/ld+json">
+        {"@type": "Event", "startDate": "2027-11-02", "location": "Berlin"}
+        </script>
+        </head><body>Newsletter 8 June 2027 in Berlin.</body></html>
+        """
+        pages = [
+            CrawledPage(
+                url="https://example.com/event",
+                title="Summit",
+                page_type="home",
+                extracted_text="Newsletter 8 June 2027 in Berlin.",
+                conference_url="https://example.com/event",
+                html=html,
+            )
+        ]
+        presence = assess_event_presence(pages, ["Berlin"], selected_months=("2027-06", "2027-11"))
+        self.assertEqual(presence.event_date, date(2027, 11, 2))
 
     def test_switzerland_allowlist_expanded(self) -> None:
         search_cities = get_cities("Switzerland")
