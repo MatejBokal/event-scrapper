@@ -26,9 +26,7 @@ logs/
 *.log
 !logs/.gitkeep
 
-# Listgen bulk output
-listgen/output/*.xlsx
-listgen/output/*.csv
-listgen/output/checkpoint.json
-listgen/output/test_checkpoint.json
+# Listgen bulk output: everything a run writes (checkpoints, crawl queues, lead
+# journals, skip logs, workbooks, denylist) stays local; only the folder is tracked.
+listgen/output/*
 !listgen/output/.gitkeep
