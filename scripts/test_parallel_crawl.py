@@ -416,6 +416,32 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(settings, {})
 
 
+class ExtractTextThreadSafetyTests(unittest.TestCase):
+    def test_trafilatura_never_runs_in_two_threads_at_once(self) -> None:
+        """trafilatura shares one lxml parser; concurrent use crashed the interpreter (access violation)."""
+        from backend import crawler
+
+        state = {"active": 0, "max": 0}
+        guard = threading.Lock()
+
+        def fake_extract(html, **_kwargs):
+            with guard:
+                state["active"] += 1
+                state["max"] = max(state["max"], state["active"])
+            time.sleep(0.02)
+            with guard:
+                state["active"] -= 1
+            return "Berlin Healthcare Congress. " * 40
+
+        with mock.patch.object(crawler.trafilatura, "extract", fake_extract):
+            threads = [threading.Thread(target=crawler._extract_text, args=("<html></html>",)) for _ in range(8)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertEqual(state["max"], 1, "trafilatura.extract ran in more than one thread at once")
+
+
 class RunBulkParityTests(unittest.TestCase):
     def _compare(self, name: str, sites=None) -> None:
         serial, serial_probe, _ = run_scenario(name, workers=1, sites=sites)
