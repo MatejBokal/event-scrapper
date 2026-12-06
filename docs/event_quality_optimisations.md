@@ -80,6 +80,20 @@ Keyword miss with JSON-LD `@type=Event` → **keep going** (treat as pass for ke
 - **Module:** `listgen/skip_log.py`
 - JSONL at `output.skip_log_file` (stamped per run); end-of-run counts by `stage/reason`.
 
+### 7. Parallel crawl workers — **SHIPPED** (default off)
+- **Setting:** `crawl.workers` in `settings.json` (1–8, default **1**), or `--crawl-workers N` on the command line (the flag wins).
+- **Why:** the crawl phase is network-bound and ran one site at a time: about 50–60 h for a 8–10k-site queue (Jun–Jul 2026 runs) and about 13 h for the 5.5k-site November run, where the keyword gate already stops ~90% of sites after two probe fetches.
+- **Module:** `listgen/parallel.py` (`run_pipelined`) + `_crawl_target` / `prepare_target` / `finish_target` in `listgen/runner.py`.
+- **How it splits the work:**
+  - *main thread* — skip rules (domain memory, hopeless URLs), then all writes: journal, checkpoint, dedup index, domain memory and denylist, workbook, links CSV.
+  - *worker threads* — gateway resolution, the start/root probe, keyword gate, `crawl_site`, presence gate, extraction, row building. Workers touch no run state; the skip log is locked.
+- **`workers = 1`** runs everything inline in the old order. It produces the same workbook rows, skip counts, done keys and console output as before this change (checked against the previous runner).
+- **Same host:** two targets on one host are never fetched at once; the second waits and is then checked against domain memory exactly as a serial run would. Official sites that a gateway resolves to are not checked against in-flight hosts, so two gateways resolving to the same site can both crawl it; the dedup index drops the duplicate rows.
+- **Ctrl-C / crash:** sites still in flight are not marked done, so a resume crawls them again (at most `workers` sites). A worker that is mid-fetch finishes or times out in the background before the process exits.
+- **Cost:** each worker may start its own headless Chromium for JS-rendered sites (typically a few hundred MB each). Start with 3–4 and watch memory. Parsing is CPU-bound under Python's GIL and the journal/checkpoint writes stay serial, so expect a few times faster, not N times.
+- **Output differences with N > 1:** the order rows are added and which of two *duplicate* rows is kept can differ between runs. Per-site progress lines are printed when the site finishes, not while it is fetched.
+- **Not parallelised:** discovery (DuckDuckGo search). It is rate-limited and parallel queries risk a block.
+
 ---
 
 ## Deferred
@@ -161,3 +175,4 @@ Prefer code defaults in `poc/backend/config.py` (or `listgen/filters.py`) with o
 | 2026-07-29 | Keyword on **first or root**; JSON-LD Event exempts keyword miss |
 | 2026-07-29 | Separate don’t-crawl vs drop-lead; log all skips |
 | 2026-07-29 | Document before implementing queue denylist + keyword gate + skip log |
+| 2026-12-06 | Parallel crawl via `crawl.workers`, default 1 so existing runs are unchanged; discovery stays serial |

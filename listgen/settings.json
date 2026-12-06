@@ -72,6 +72,7 @@
     "max_crawl_depth": 2,
     "listing_max_per_run": 25,
     "site_timeout_seconds": 180,
+    "workers": 1,
     "one_url_per_domain": true,
     "domain_denylist_file": "listgen/output/domain_denylist.json",
     "require_event_keyword": true,

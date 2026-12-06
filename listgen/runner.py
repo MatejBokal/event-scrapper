@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dc_field
 
 import json
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from backend.crawler import get_conference_name
 from backend.domains import is_gateway_domain
@@ -24,7 +24,8 @@ from listgen.country_data import (
     get_region_profile_for_country,
     get_search_cities,
 )
-from listgen.domain_memory import DomainMemory, looks_like_mill_or_listing
+from listgen.domain_memory import DomainMemory, looks_like_mill_or_listing, registrable_host
+from listgen.parallel import MAX_WORKERS, run_pipelined
 from listgen.skip_log import SkipLog, resolve_skip_log_path
 from listgen.crawl_journal import (
     JournalPaths,
@@ -328,7 +329,9 @@ def _make_progress_logger(
     city: str = "",
     field: str = "",
     task_key: str = "",
+    echo: Callable[[str], None] | None = None,
 ):
+    """Progress callback for ``run_crawl_phase``. ``echo`` replaces ``print`` (crawl workers buffer)."""
     stage_map = {
         "queue_skip": ("queue_skip", "dont_crawl"),
         "keyword_rejected": ("keyword_gate", "dont_crawl"),
@@ -336,7 +339,10 @@ def _make_progress_logger(
     }
 
     def _on_progress(stage: str, payload: dict[str, Any]) -> None:
-        _print_progress(stage, payload)
+        if echo is None:
+            _print_progress(stage, payload)
+        else:
+            echo(f"[{stage}] {payload.get('message', stage)}")
         mapped = stage_map.get(stage)
         if not mapped:
             return
@@ -380,15 +386,35 @@ def _resolve_run_mode(settings: dict[str, Any], argv: list[str]) -> str:
     return get_run_mode(settings)
 
 
+def _cli_crawl_workers(argv: list[str]) -> str | None:
+    """Value of ``--crawl-workers N`` / ``--crawl-workers=N`` if given."""
+    for position, arg in enumerate(argv):
+        if arg == "--crawl-workers":
+            return argv[position + 1] if position + 1 < len(argv) else ""
+        if arg.startswith("--crawl-workers="):
+            return arg.split("=", 1)[1]
+    return None
+
+
 def _apply_cli_overrides(settings: dict[str, Any], argv: list[str]) -> None:
     if "--links-only" in argv:
         settings["run_mode"] = "links_only"
+    workers = _cli_crawl_workers(argv)
+    if workers is not None:
+        crawl_cfg = settings.get("crawl")
+        if not isinstance(crawl_cfg, dict):
+            crawl_cfg = settings["crawl"] = {}
+        crawl_cfg["workers"] = workers
 
 
 def _parse_settings_path(argv: list[str]) -> tuple[Path, list[str]]:
     from listgen.settings_loader import DEFAULT_SETTINGS_PATH
 
     args = [a for a in argv if a not in ("--test", "--links-only")]
+    if "--crawl-workers" in args:
+        position = args.index("--crawl-workers")
+        del args[position : position + 2]
+    args = [a for a in args if not a.startswith("--crawl-workers=")]
     if "--test" in argv:
         idx = argv.index("--test")
         if idx + 1 < len(argv) and not argv[idx + 1].startswith("-") and not argv[idx + 1].endswith(".json"):
@@ -566,6 +592,199 @@ def _build_task_contexts(
             region_name=profile.display_name,
         )
     return contexts
+
+
+def _crawl_workers(settings: dict[str, Any]) -> int:
+    """Parallel crawl workers from ``crawl.workers``. 1 keeps the original serial loop."""
+    crawl_cfg = settings.get("crawl", {}) if isinstance(settings.get("crawl"), dict) else {}
+    raw = crawl_cfg.get("workers", 1)
+    try:
+        workers = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"crawl.workers must be an integer from 1 to {MAX_WORKERS}, got {raw!r}"
+        ) from None
+    if workers < 1:
+        raise ValueError(f"crawl.workers must be an integer from 1 to {MAX_WORKERS}, got {raw!r}")
+    if workers > MAX_WORKERS:
+        print(f"crawl.workers={workers} capped at {MAX_WORKERS}", flush=True)
+        workers = MAX_WORKERS
+    return workers
+
+
+def _echo(line: str) -> None:
+    print(line, flush=True)
+
+
+@dataclass
+class _CrawlJob:
+    """One queue target that passed the skip checks and will be fetched."""
+
+    index: int
+    target: Any
+    task: TaskContext
+    is_gateway: bool
+
+
+@dataclass
+class _CrawlOutcome:
+    """What a crawl worker found. Applied to the run state on the main thread only.
+
+    kind: gateway_failed | gateway_empty | no_pages | presence_failed | crawled
+    """
+
+    kind: str
+    lines: list[str] = dc_field(default_factory=list)
+    crawl_targets: list[Any] = dc_field(default_factory=list)
+    crawl_result: Any = None
+    result_site: Any = None
+    presence: Any = None
+    crawled_link_rows: list[dict[str, Any]] = dc_field(default_factory=list)
+    conf_rows: list[dict[str, Any]] = dc_field(default_factory=list)
+    lead_rows: list[dict[str, Any]] = dc_field(default_factory=list)
+
+
+def _crawl_target(
+    job: _CrawlJob,
+    *,
+    contact_type: str,
+    max_conferences: int,
+    skip_log: SkipLog,
+    buffered: bool,
+) -> _CrawlOutcome:
+    """Fetch, gate and extract one target. Safe to run on a worker thread.
+
+    Touches no shared run state: no journal, checkpoint, dedup index or domain memory.
+    The skip log is the only shared object and it is locked. With ``buffered`` the progress
+    lines are returned in the outcome (printed later in order) instead of printed here.
+    """
+    target, task = job.target, job.task
+    lines: list[str] = []
+    emit = lines.append if buffered else _echo
+    outcome = _CrawlOutcome(kind="crawled", lines=lines)
+
+    params = SearchParams(
+        field=task.field,
+        region=task.region_name,
+        selected_months=_months_for_target(target),
+        contact_type=contact_type,
+        max_conferences=max_conferences,
+        target_city=task.city,
+        city_allowlist=tuple(get_city_allowlist(task.country)),
+        event_keywords=tuple(get_event_keywords(task.country)),
+    )
+
+    if job.is_gateway:
+        emit("  resolving official URL from gateway page...")
+        try:
+            official_sites, discoveries = resolve_gateway_site(target.site, params)
+        except Exception as exc:
+            emit(f"  gateway resolution failed ({exc}) — marking done and continuing")
+            outcome.kind = "gateway_failed"
+            return outcome
+        if discoveries:
+            emit(f"  found {len(discoveries)} official URL(s)")
+        if not official_sites:
+            emit("  no official URL found — marking done and continuing")
+            outcome.kind = "gateway_empty"
+            return outcome
+        crawl_targets_for_site = official_sites
+    else:
+        crawl_targets_for_site = [target.site]
+    outcome.crawl_targets = crawl_targets_for_site
+
+    on_progress = _make_progress_logger(
+        skip_log,
+        country=task.country,
+        city=task.city,
+        field=task.field,
+        task_key=task.task_key,
+        echo=emit,
+    )
+    crawl_result = run_crawl_phase(crawl_targets_for_site, params, on_progress=on_progress)
+    outcome.crawl_result = crawl_result
+    for error in crawl_result.errors:
+        emit(f"  warning: {error}")
+    if not crawl_result.crawled_pages:
+        emit("  no pages kept after gates — marking done and continuing")
+        outcome.kind = "no_pages"
+        return outcome
+
+    lead_source_urls = {contact.source_url.rstrip("/") for contact in crawl_result.contacts}
+    result_site = crawl_targets_for_site[0] if crawl_targets_for_site else target.site
+    conference_name = get_conference_name(crawl_result.crawled_pages) or result_site.title
+    site_has_email = bool(crawl_result.leads)
+
+    outcome.result_site = result_site
+    outcome.crawled_link_rows = rows_from_crawl(
+        crawl_result.crawled_pages,
+        conference_name=conference_name,
+        lead_source_urls=lead_source_urls,
+        found_in_tasks=target.found_in_tasks,
+    )
+
+    site_key = result_site.url.rstrip("/")
+    site_pages = [
+        page
+        for page in crawl_result.crawled_pages
+        if page.conference_url.rstrip("/") == site_key
+    ] or list(crawl_result.crawled_pages)
+    presence = assess_event_presence(
+        site_pages,
+        get_city_allowlist(task.country),
+        selected_months=_months_for_target(target),
+    )
+    outcome.presence = presence
+    if not presence.passes:
+        emit(f"  skip export — needs page date + city ({presence.reason})")
+        skip_log.log(
+            stage="presence_gate",
+            decision="drop_lead",
+            reason=presence.reason,
+            detail="missing date and/or allowlisted city on crawled pages",
+            url=result_site.url,
+            country=task.country,
+            city=task.city,
+            field=task.field,
+            task_key=task.task_key,
+        )
+        outcome.kind = "presence_failed"
+        return outcome
+
+    event_date_label = presence.event_date.isoformat() if presence.event_date else None
+    venue_city = presence.matched_city
+
+    for task_ctx in target.tasks:
+        outcome.conf_rows.append(
+            _conferences_from_crawl(
+                site_url=result_site.url,
+                site_title=result_site.title,
+                site_score=result_site.url_score,
+                site_source=result_site.source or target.site.source,
+                pages=site_pages,
+                country=task_ctx.country,
+                city=task_ctx.city,
+                field=task_ctx.field,
+                months_label=task_ctx.months_label,
+                has_email=site_has_email,
+                event_date=event_date_label,
+                venue_city=venue_city,
+            )
+        )
+        for lead in crawl_result.leads:
+            row = _lead_to_row(
+                lead,
+                country=task_ctx.country,
+                city=task_ctx.city,
+                field=task_ctx.field,
+                months_label=task_ctx.months_label,
+            )
+            if event_date_label:
+                row["event_date"] = event_date_label
+            if not row.get("location"):
+                row["location"] = venue_city
+            outcome.lead_rows.append(row)
+    return outcome
 
 
 def run_bulk(
@@ -833,15 +1052,25 @@ def run_bulk(
             conf_total = result_dedup.conference_count
             lead_total = result_dedup.lead_count
 
-    for index, target in enumerate(crawl_iter, start=1):
+    crawl_workers = _crawl_workers(settings)
+    if crawl_workers > 1:
+        print(
+            f"Crawl workers: {crawl_workers} sites fetched in parallel "
+            f"(crawl.workers = 1 gives the original serial crawl)",
+            flush=True,
+        )
+
+    def prepare_target(item: tuple[int, Any]) -> _CrawlJob | None:
+        """Main thread: apply the skip rules. Returns None when the target is not fetched."""
+        index, target = item
         if crawl_resume is None and target.url_key in crawl_done_urls:
             print(f"[crawl {index}/{crawl_total}] skip {target.site.url}", flush=True)
-            continue
+            return None
 
         task = primary_task(target)
         if task is None:
             print(f"[crawl {index}/{crawl_total}] skip {target.site.url} (no task context)", flush=True)
-            continue
+            return None
 
         skip_reason = domain_memory.should_skip(target.site.url)
         if skip_reason and not is_gateway_domain(target.site.url):
@@ -872,7 +1101,7 @@ def run_bulk(
                 lead_total=lead_total,
                 memory=domain_memory,
             )
-            continue
+            return None
 
         hopeless = classify_hopeless_url(target.site.url)
         if hopeless and not is_gateway_domain(target.site.url):
@@ -903,92 +1132,47 @@ def run_bulk(
                 lead_total=lead_total,
                 memory=domain_memory,
             )
-            continue
+            return None
 
-        if is_gateway_domain(target.site.url):
+        is_gateway = is_gateway_domain(target.site.url)
+        if is_gateway:
             print(
                 f"[crawl {index}/{crawl_total}] gateway {target.site.url} "
                 f"({len(target.tasks)} tasks: {target.found_in_tasks})",
                 flush=True,
             )
-            params = SearchParams(
-                field=task.field,
-                region=task.region_name,
-                selected_months=_months_for_target(target),
-                contact_type=contact_type,
-                max_conferences=max_conferences,
-                target_city=task.city,
-                city_allowlist=tuple(get_city_allowlist(task.country)),
-                event_keywords=tuple(get_event_keywords(task.country)),
-            )
-            print("  resolving official URL from gateway page...", flush=True)
-            try:
-                official_sites, discoveries = resolve_gateway_site(target.site, params)
-            except Exception as exc:
-                print(f"  gateway resolution failed ({exc}) — marking done and continuing", flush=True)
-                if crawl_resume is not None:
-                    _journal_mark_site_done(
-                        checkpoint=checkpoint,
-                        journal_paths=journal_paths,
-                        state=state,
-                        target=target,
-                        done_keys=done_keys,
-                        conf_total=conf_total,
-                        lead_total=lead_total,
-                    )
-                else:
-                    crawl_done_urls.add(target.url_key)
-                continue
-            if discoveries:
-                print(f"  found {len(discoveries)} official URL(s)", flush=True)
-            if not official_sites:
-                print("  no official URL found — marking done and continuing", flush=True)
-                if crawl_resume is not None:
-                    _journal_mark_site_done(
-                        checkpoint=checkpoint,
-                        journal_paths=journal_paths,
-                        state=state,
-                        target=target,
-                        done_keys=done_keys,
-                        conf_total=conf_total,
-                        lead_total=lead_total,
-                    )
-                else:
-                    crawl_done_urls.add(target.url_key)
-                continue
-            crawl_targets_for_site = official_sites
         else:
             print(
                 f"[crawl {index}/{crawl_total}] {target.site.url} "
                 f"({len(target.tasks)} tasks: {target.found_in_tasks})",
                 flush=True,
             )
+        return _CrawlJob(index=index, target=target, task=task, is_gateway=is_gateway)
 
-            params = SearchParams(
-                field=task.field,
-                region=task.region_name,
-                selected_months=_months_for_target(target),
-                contact_type=contact_type,
-                max_conferences=max_conferences,
-                target_city=task.city,
-                city_allowlist=tuple(get_city_allowlist(task.country)),
-                event_keywords=tuple(get_event_keywords(task.country)),
-            )
-            crawl_targets_for_site = [target.site]
+    def finish_target(job: _CrawlJob, outcome: _CrawlOutcome) -> None:
+        """Main thread: record what the worker found in the journal, checkpoint and dedup index."""
+        nonlocal conf_total, lead_total
+        index, target = job.index, job.target
+        for line in outcome.lines:
+            print(line, flush=True)
 
-        on_progress = _make_progress_logger(
-            skip_log,
-            country=task.country,
-            city=task.city,
-            field=task.field,
-            task_key=task.task_key,
-        )
-        crawl_result = run_crawl_phase(crawl_targets_for_site, params, on_progress=on_progress)
-        if crawl_result.errors:
-            for error in crawl_result.errors:
-                print(f"  warning: {error}", flush=True)
-        if not crawl_result.crawled_pages:
-            print("  no pages kept after gates — marking done and continuing", flush=True)
+        if outcome.kind in ("gateway_failed", "gateway_empty"):
+            if crawl_resume is not None:
+                _journal_mark_site_done(
+                    checkpoint=checkpoint,
+                    journal_paths=journal_paths,
+                    state=state,
+                    target=target,
+                    done_keys=done_keys,
+                    conf_total=conf_total,
+                    lead_total=lead_total,
+                )
+            else:
+                crawl_done_urls.add(target.url_key)
+            return
+
+        crawl_result = outcome.crawl_result
+        if outcome.kind == "no_pages":
             _mark_target_done(
                 crawl_resume=crawl_resume,
                 checkpoint=checkpoint,
@@ -1001,53 +1185,16 @@ def run_bulk(
                 lead_total=lead_total,
                 memory=domain_memory,
             )
-            continue
+            return
 
-        lead_source_urls = {contact.source_url.rstrip("/") for contact in crawl_result.contacts}
-        result_site = crawl_targets_for_site[0] if crawl_targets_for_site else target.site
-        conference_name = get_conference_name(crawl_result.crawled_pages) or result_site.title
-        site_has_email = bool(crawl_result.leads)
-
-        crawled_link_rows = rows_from_crawl(
-            crawl_result.crawled_pages,
-            conference_name=conference_name,
-            lead_source_urls=lead_source_urls,
-            found_in_tasks=target.found_in_tasks,
-        )
-        rotated = append_links_csv(links_path, crawled_link_rows, max_bytes=file_limit)
+        rotated = append_links_csv(links_path, outcome.crawled_link_rows, max_bytes=file_limit)
         if rotated:
             _notify_rotation("links", rotated)
 
-        site_key = result_site.url.rstrip("/")
-        site_pages = [
-            page
-            for page in crawl_result.crawled_pages
-            if page.conference_url.rstrip("/") == site_key
-        ] or list(crawl_result.crawled_pages)
-        presence = assess_event_presence(
-            site_pages,
-            get_city_allowlist(task.country),
-            selected_months=_months_for_target(target),
-        )
-        if not presence.passes:
-            print(
-                f"  skip export — needs page date + city ({presence.reason})",
-                flush=True,
-            )
-            skip_log.log(
-                stage="presence_gate",
-                decision="drop_lead",
-                reason=presence.reason,
-                detail="missing date and/or allowlisted city on crawled pages",
-                url=result_site.url,
-                country=task.country,
-                city=task.city,
-                field=task.field,
-                task_key=task.task_key,
-            )
+        if outcome.kind == "presence_failed":
             # Same-run only: don't revisit this host. Persist denylist for clear mills only.
-            if looks_like_mill_or_listing(result_site.url):
-                domain_memory.deny(result_site.url, reason=presence.reason)
+            if looks_like_mill_or_listing(outcome.result_site.url):
+                domain_memory.deny(outcome.result_site.url, reason=outcome.presence.reason)
             _mark_target_done(
                 crawl_resume=crawl_resume,
                 checkpoint=checkpoint,
@@ -1060,50 +1207,16 @@ def run_bulk(
                 lead_total=lead_total,
                 memory=domain_memory,
             )
-            continue
+            return
 
         # First crawl of this domain already followed same-domain pages — don't revisit.
-        for site in crawl_targets_for_site:
+        for site in outcome.crawl_targets:
             domain_memory.mark_crawled(site.url)
         domain_memory.mark_crawled(target.site.url)
         _persist_domain_memory(state, domain_memory)
 
-        event_date_label = presence.event_date.isoformat() if presence.event_date else None
-        venue_city = presence.matched_city
-
-        conf_rows: list[dict[str, Any]] = []
-        lead_rows: list[dict[str, Any]] = []
-        for task_ctx in target.tasks:
-            conf_rows.append(
-                _conferences_from_crawl(
-                    site_url=result_site.url,
-                    site_title=result_site.title,
-                    site_score=result_site.url_score,
-                    site_source=result_site.source or target.site.source,
-                    pages=site_pages,
-                    country=task_ctx.country,
-                    city=task_ctx.city,
-                    field=task_ctx.field,
-                    months_label=task_ctx.months_label,
-                    has_email=site_has_email,
-                    event_date=event_date_label,
-                    venue_city=venue_city,
-                )
-            )
-            for lead in crawl_result.leads:
-                row = _lead_to_row(
-                    lead,
-                    country=task_ctx.country,
-                    city=task_ctx.city,
-                    field=task_ctx.field,
-                    months_label=task_ctx.months_label,
-                )
-                if event_date_label:
-                    row["event_date"] = event_date_label
-                if not row.get("location"):
-                    row["location"] = venue_city
-                lead_rows.append(row)
-
+        conf_rows = outcome.conf_rows
+        lead_rows = outcome.lead_rows
         if crawl_resume is not None:
             new_conf_rows = result_dedup.filter_new_conferences(conf_rows)
             new_lead_rows = result_dedup.filter_new_leads(lead_rows)
@@ -1162,10 +1275,25 @@ def run_bulk(
                 print(f"  warning: {error}", flush=True)
         print(
             f"  +{added_conf} conference rows, +{added_lead} lead rows, "
-            f"+{len(crawled_link_rows)} crawled pages "
+            f"+{len(outcome.crawled_link_rows)} crawled pages "
             f"(unique totals: {conf_total}, {lead_total})",
             flush=True,
         )
+
+    run_pipelined(
+        enumerate(crawl_iter, start=1),
+        prepare=prepare_target,
+        work=lambda job: _crawl_target(
+            job,
+            contact_type=contact_type,
+            max_conferences=max_conferences,
+            skip_log=skip_log,
+            buffered=crawl_workers > 1,
+        ),
+        finish=finish_target,
+        workers=crawl_workers,
+        group_of=lambda item: registrable_host(item[1].site.url) or None,
+    )
 
     if crawl_resume is not None:
         write_workbook_from_journal(journal_paths, output_path)

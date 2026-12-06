@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from collections import Counter
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -32,6 +33,8 @@ class SkipLog:
         self.path = path
         self.run_id = run_id
         self._counts: Counter[tuple[str, str]] = Counter()
+        # Crawl workers log from several threads; keep each event line whole.
+        self._lock = threading.Lock()
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
     def log(
@@ -67,15 +70,19 @@ class SkipLog:
             field=field,
             task_key=task_key,
         )
-        with self.path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(asdict(event), ensure_ascii=False) + "\n")
-        self._counts[(stage, reason)] += 1
+        line = json.dumps(asdict(event), ensure_ascii=False) + "\n"
+        with self._lock:
+            with self.path.open("a", encoding="utf-8") as handle:
+                handle.write(line)
+            self._counts[(stage, reason)] += 1
 
     def summary_lines(self) -> list[str]:
-        if not self._counts:
+        with self._lock:
+            counts = dict(self._counts)
+        if not counts:
             return ["skip log: (no skips)"]
         lines = [f"skip log: {self.path}"]
-        for (stage, reason), count in sorted(self._counts.items(), key=lambda x: (-x[1], x[0])):
+        for (stage, reason), count in sorted(counts.items(), key=lambda x: (-x[1], x[0])):
             lines.append(f"  {count:4d}  {stage}/{reason}")
         return lines
 
