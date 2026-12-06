@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import sys
 import tempfile
 import threading
@@ -454,6 +455,33 @@ class RunBulkParityTests(unittest.TestCase):
         self.assertEqual(snap["skips"].get("presence_gate/missing_date_and_city") or snap["skips"].get("presence_gate/missing_date"), 2)
         self.assertIn("gateway resolution failed", output)
         self.assertIn("no official URL found", output)
+
+    def test_parallel_console_keeps_each_site_under_its_own_header(self) -> None:
+        """With 4 workers a site's lines are printed together with its '[crawl i/N]' line."""
+        _snap, _probe, output = run_scenario("fresh", workers=4)
+        header_re = re.compile(r"^\[crawl (\d+)/\d+\] (https://\S+)")  # plain (non-gateway, non-skipped) sites
+        any_header = re.compile(r"^\[crawl (\d+)/\d+\]")
+        lines = output.splitlines()
+
+        # Sites are reported as they finish (a slow site must not hold back the rest), so the
+        # numbers need not ascend; each fetched site must be reported exactly once.
+        numbers = [
+            int(m.group(1))
+            for line in lines
+            if (m := any_header.match(line)) and " skip " not in line
+        ]
+        self.assertEqual(len(numbers), len(set(numbers)), "a site was reported twice")
+
+        checked_lines = 0
+        current_url = None
+        for line in lines:
+            if any_header.match(line):
+                match = header_re.match(line)
+                current_url = match.group(2) if match else None
+            elif current_url and "https://" in line:
+                self.assertIn(current_url, line, f"line under another site's header: {line!r}")
+                checked_lines += 1
+        self.assertGreater(checked_lines, 0)
 
 
 if __name__ == "__main__":

@@ -624,6 +624,9 @@ class _CrawlJob:
     target: Any
     task: TaskContext
     is_gateway: bool
+    # The "[crawl i/N] ..." line. Printed when the job is dispatched (workers = 1) or together with
+    # the job's own progress lines once it finishes (workers > 1), so one site's output stays together.
+    header: str = ""
 
 
 @dataclass
@@ -1135,24 +1138,20 @@ def run_bulk(
             return None
 
         is_gateway = is_gateway_domain(target.site.url)
-        if is_gateway:
-            print(
-                f"[crawl {index}/{crawl_total}] gateway {target.site.url} "
-                f"({len(target.tasks)} tasks: {target.found_in_tasks})",
-                flush=True,
-            )
-        else:
-            print(
-                f"[crawl {index}/{crawl_total}] {target.site.url} "
-                f"({len(target.tasks)} tasks: {target.found_in_tasks})",
-                flush=True,
-            )
-        return _CrawlJob(index=index, target=target, task=task, is_gateway=is_gateway)
+        header = (
+            f"[crawl {index}/{crawl_total}] {'gateway ' if is_gateway else ''}{target.site.url} "
+            f"({len(target.tasks)} tasks: {target.found_in_tasks})"
+        )
+        if crawl_workers <= 1:
+            print(header, flush=True)
+        return _CrawlJob(index=index, target=target, task=task, is_gateway=is_gateway, header=header)
 
     def finish_target(job: _CrawlJob, outcome: _CrawlOutcome) -> None:
         """Main thread: record what the worker found in the journal, checkpoint and dedup index."""
         nonlocal conf_total, lead_total
         index, target = job.index, job.target
+        if crawl_workers > 1:
+            print(job.header, flush=True)
         for line in outcome.lines:
             print(line, flush=True)
 

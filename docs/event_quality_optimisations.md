@@ -91,7 +91,7 @@ Keyword miss with JSON-LD `@type=Event` → **keep going** (treat as pass for ke
 - **Same host:** two targets on one host are never fetched at once; the second waits and is then checked against domain memory exactly as a serial run would. Official sites that a gateway resolves to are not checked against in-flight hosts, so two gateways resolving to the same site can both crawl it; the dedup index drops the duplicate rows.
 - **Ctrl-C / crash:** sites still in flight are not marked done, so a resume crawls them again (at most `workers` sites). A worker that is mid-fetch finishes or times out in the background before the process exits.
 - **Cost:** each worker may start its own headless Chromium for JS-rendered sites (typically a few hundred MB each). Start with 3–4 and watch memory. Parsing is CPU-bound under Python's GIL and the journal/checkpoint writes stay serial, so expect a few times faster, not N times.
-- **Output differences with N > 1:** the order rows are added and which of two *duplicate* rows is kept can differ between runs. Per-site progress lines are printed when the site finishes, not while it is fetched.
+- **Output differences with N > 1:** the order rows are added and which of two *duplicate* rows is kept can differ between runs. Each site's `[crawl i/N]` line and progress lines are printed together when the site finishes, in completion order (a slow site does not hold back the others), not while it is fetched; skip lines are still printed at dispatch.
 - **Not parallelised:** discovery (DuckDuckGo search). It is rate-limited and parallel queries risk a block.
 
 ---
