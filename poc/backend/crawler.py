@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from collections import deque
 from urllib.parse import urljoin, urlparse
@@ -191,8 +192,17 @@ def _extract_title(html: str) -> str:
     return ""
 
 
+# trafilatura parses every page with one module-level lxml HTMLParser that all callers share.
+# lxml parsers must not be used by two threads at once: with several crawl workers this
+# crashed the whole interpreter (Windows access violation inside lxml.etree) in about 1 of 20
+# fresh processes. BeautifulSoup(..., "lxml") builds its own parser per call and is safe.
+# The call is mostly Python code the GIL serialises anyway, so the lock costs little.
+_TRAFILATURA_LOCK = threading.Lock()
+
+
 def _extract_text(html: str) -> str:
-    text = trafilatura.extract(html, include_comments=False, include_tables=True)
+    with _TRAFILATURA_LOCK:
+        text = trafilatura.extract(html, include_comments=False, include_tables=True)
     if text and len(text.strip()) >= MIN_PAGE_TEXT_LENGTH:
         return text.strip()
 
