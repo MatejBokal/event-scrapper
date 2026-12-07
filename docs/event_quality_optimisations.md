@@ -82,7 +82,7 @@ Keyword miss with JSON-LD `@type=Event` → **keep going** (treat as pass for ke
 
 ### 7. Parallel crawl workers — **SHIPPED** (default off)
 - **Setting:** `crawl.workers` in `settings.json` (1–8, default **1**), or `--crawl-workers N` on the command line (the flag wins).
-- **Why:** the crawl phase is network-bound and ran one site at a time: about 50–60 h for a 8–10k-site queue (Jun–Jul 2026 runs) and about 13 h for the 5.5k-site November run, where the keyword gate already stops ~90% of sites after two probe fetches.
+- **Why:** the crawl phase is network-bound and ran one site at a time: about 50–60 h for a 8–10k-site queue (Jun–Jul 2026 runs) and about a day for the 5.5k-site November queue at the 16 s per site measured below. (The November run itself ended after ~13 h only because ~3,450 sites failed instantly in two network drops — see section 8. Of the sites it did fetch, the keyword gate rejected roughly two thirds.)
 - **Module:** `listgen/parallel.py` (`run_pipelined`) + `_crawl_target` / `prepare_target` / `finish_target` in `listgen/runner.py`.
 - **How it splits the work:**
   - *main thread* — skip rules (domain memory, hopeless URLs), then all writes: journal, checkpoint, dedup index, domain memory and denylist, workbook, links CSV.
@@ -94,6 +94,15 @@ Keyword miss with JSON-LD `@type=Event` → **keep going** (treat as pass for ke
 - **Output differences with N > 1:** the order rows are added and which of two *duplicate* rows is kept can differ between runs. Each site's `[crawl i/N]` line and progress lines are printed together when the site finishes, in completion order (a slow site does not hold back the others), not while it is fetched; skip lines are still printed at dispatch.
 - **Thread safety — trafilatura is serialised.** `trafilatura.extract` parses with one module-level lxml parser shared by every caller, and lxml parsers must not be used by two threads at once. Unlocked, a 4-worker crawl died in about 1 of 3 real runs (exit `0xC0000005`, access violation inside `lxml.etree`, seconds after the start), and about 3% of fresh 4-thread processes crashed in isolation. `crawler._extract_text` now holds a lock around that one call (0 crashes in 200 launches); BeautifulSoup builds its own parser per call and needs none. Any new code that calls trafilatura (or shares an lxml parser) from the crawl threads must go through the same lock.
 - **Not parallelised:** discovery (DuckDuckGo search). It is rate-limited and parallel queries risk a block.
+
+### 8. A failed fetch is not a verdict on the site — **SHIPPED**
+- **Problem:** every fetch error became "no pages", and the site was marked done. On 24 Nov 2026 two network drops put 3,451 of 5,472 sites in that state within two minutes of run time.
+- **Modules:** `poc/backend/fetch_errors.py` (which errors may pass later), `listgen/netguard.py` (pause while offline), `_crawl_target_guarded` in `listgen/runner.py`.
+- **Retryable:** DNS failure, refused or reset connection, timeout, HTTP 408/429/500/502/503/504. A 404, 403 or 410 is still an answer about the site and is recorded as before.
+- **Behaviour:** a site whose fetch failed is **not** marked done; the skip log gets `fetch/unreachable` and the end of the run says how many are pending. Resume retries them. Permanently dead domains therefore stay pending and are tried again on each resume.
+- **Offline:** if a fetch fails and no connectivity check URL answers (`netguard.CHECK_URLS`), the crawl pauses until one does, then retries that site. Ctrl-C works while paused.
+- **Repairing an older run:** `python -m listgen.requeue` shows which sites of the latest run were never fetched (`keyword_gate/no_pages`, plus ticket/listing pages whose outcome is not logged by URL); `--apply` backs up the run files to `listgen/output/backup_requeue_*/` and takes them off the done list; then `python -m listgen` resumes. Not while a crawl is running.
+- **Known limit, unchanged:** if middle checkpoint parts (`checkpoint_*_partN.json`) have been deleted, the runner stops reading at the gap and does not see the newest done list, so a plain resume re-crawls the whole queue. `listgen.requeue --apply` reads past the gap and writes the done log, which the runner does use.
 
 ---
 
@@ -178,3 +187,4 @@ Prefer code defaults in `poc/backend/config.py` (or `listgen/filters.py`) with o
 | 2026-07-29 | Document before implementing queue denylist + keyword gate + skip log |
 | 2026-12-06 | Parallel crawl via `crawl.workers`, default 1 so existing runs are unchanged; discovery stays serial |
 | 2026-12-06 | Real-data check (100 sites of the Nov queue): 4 workers 3.2–3.7x faster than 1, same 16 conferences / 11 leads. Found and fixed a native crash from concurrent trafilatura use (now locked) |
+| 2026-12-07 | Fetch failures leave a site pending instead of done; crawl pauses while offline; `listgen.requeue` repairs older runs |

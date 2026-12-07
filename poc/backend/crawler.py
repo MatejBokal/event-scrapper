@@ -14,6 +14,7 @@ from requests import HTTPError
 import trafilatura
 from bs4 import BeautifulSoup
 
+from backend import fetch_errors
 from backend.config import (
     JS_FRAMEWORK_MARKERS,
     GATEWAY_PAGE_TIMEOUT_SECONDS,
@@ -100,8 +101,12 @@ def _open_playwright_session() -> PlaywrightSession | None:
 
 
 def _fetch_html_http(url: str, session: requests.Session, *, timeout: int = 20) -> tuple[str, str]:
-    response = session.get(url, timeout=timeout)
-    response.raise_for_status()
+    try:
+        response = session.get(url, timeout=timeout)
+        response.raise_for_status()
+    except requests.RequestException as exc:
+        fetch_errors.note(exc)
+        raise
     content_type = response.headers.get("Content-Type", "")
     if "text" not in content_type and "html" not in content_type:
         return url, ""
@@ -261,11 +266,22 @@ def fetch_single_page(
             active_playwright.close()
 
 
-def probe_page(url: str, *, conference_url: str = "") -> CrawledPage | None:
-    """Fetch one page into a CrawledPage for keyword/presence probes. Returns None on failure."""
+def probe_page(
+    url: str,
+    *,
+    conference_url: str = "",
+    failures: list[str] | None = None,
+) -> CrawledPage | None:
+    """Fetch one page into a CrawledPage for keyword/presence probes. Returns None on failure.
+
+    ``failures`` collects URLs whose fetch failed in a way that may succeed later, so the
+    caller can tell them apart from pages that really are empty or missing.
+    """
     try:
         final_url, html = fetch_single_page(url)
-    except Exception:
+    except Exception as exc:
+        if failures is not None and fetch_errors.is_retryable(exc):
+            failures.append(url)
         return None
     if not html:
         return None

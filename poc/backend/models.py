@@ -231,3 +231,5 @@ class PipelineResult:
     pages_without_emails: list[CrawledPage] = field(default_factory=list)
     stats: PipelineStats = field(default_factory=PipelineStats)
     errors: list[str] = field(default_factory=list)
+    # Sites that could not be fetched. They got no verdict and are worth retrying.
+    unreachable_urls: list[str] = field(default_factory=list)

@@ -13,6 +13,7 @@ from typing import Any, Callable
 from backend.crawler import get_conference_name
 from backend.domains import is_gateway_domain
 from backend.event_presence import assess_event_presence
+from backend.fetch_errors import retryable_error_count
 from backend.listing_discovery import resolve_gateway_site
 from backend.models import LeadResult, PipelineResult, SearchParams
 from backend.pipeline import run_crawl_phase, run_discovery
@@ -25,6 +26,7 @@ from listgen.country_data import (
     get_search_cities,
 )
 from listgen.domain_memory import DomainMemory, looks_like_mill_or_listing, registrable_host
+from listgen.netguard import NetworkGuard
 from listgen.parallel import MAX_WORKERS, run_pipelined
 from listgen.skip_log import SkipLog, resolve_skip_log_path
 from listgen.crawl_journal import (
@@ -633,7 +635,9 @@ class _CrawlJob:
 class _CrawlOutcome:
     """What a crawl worker found. Applied to the run state on the main thread only.
 
-    kind: gateway_failed | gateway_empty | no_pages | presence_failed | crawled
+    kind: gateway_failed | gateway_empty | no_pages | unreachable | presence_failed | crawled
+
+    ``unreachable`` means a fetch failed: the site is not marked done and a resume retries it.
     """
 
     kind: str
@@ -709,6 +713,9 @@ def _crawl_target(
     for error in crawl_result.errors:
         emit(f"  warning: {error}")
     if not crawl_result.crawled_pages:
+        if crawl_result.unreachable_urls:
+            outcome.kind = "unreachable"
+            return outcome
         emit("  no pages kept after gates — marking done and continuing")
         outcome.kind = "no_pages"
         return outcome
@@ -787,6 +794,31 @@ def _crawl_target(
             if not row.get("location"):
                 row["location"] = venue_city
             outcome.lead_rows.append(row)
+    return outcome
+
+
+def _crawl_target_guarded(job: _CrawlJob, *, guard: NetworkGuard, **kwargs: Any) -> _CrawlOutcome:
+    """``_crawl_target``, but a failed fetch never becomes a verdict on the site.
+
+    If the network turns out to be down, wait for it and try the site once more.
+    """
+
+    def attempt() -> _CrawlOutcome:
+        errors_before = retryable_error_count()
+        outcome = _crawl_target(job, **kwargs)
+        if retryable_error_count() == errors_before:
+            return outcome
+        # Gateway fetches swallow their errors, so any failure there leaves the result unknown.
+        if outcome.kind in ("gateway_failed", "gateway_empty"):
+            outcome.kind = "unreachable"
+        # The connection may have dropped half way through a site that first answered.
+        elif outcome.kind in ("no_pages", "presence_failed") and not guard.is_up():
+            outcome.kind = "unreachable"
+        return outcome
+
+    outcome = attempt()
+    if outcome.kind == "unreachable" and not guard.is_up() and guard.wait_until_up():
+        outcome = attempt()
     return outcome
 
 
@@ -1055,6 +1087,7 @@ def run_bulk(
             conf_total = result_dedup.conference_count
             lead_total = result_dedup.lead_count
 
+    unreachable_total = 0
     crawl_workers = _crawl_workers(settings)
     if crawl_workers > 1:
         print(
@@ -1148,12 +1181,29 @@ def run_bulk(
 
     def finish_target(job: _CrawlJob, outcome: _CrawlOutcome) -> None:
         """Main thread: record what the worker found in the journal, checkpoint and dedup index."""
-        nonlocal conf_total, lead_total
+        nonlocal conf_total, lead_total, unreachable_total
         index, target = job.index, job.target
         if crawl_workers > 1:
             print(job.header, flush=True)
         for line in outcome.lines:
             print(line, flush=True)
+
+        if outcome.kind == "unreachable":
+            # Deliberately no journal, checkpoint or domain memory update.
+            unreachable_total += 1
+            print("  could not be fetched — left pending for the next resume", flush=True)
+            skip_log.log(
+                stage="fetch",
+                decision="retry_later",
+                reason="unreachable",
+                detail="a fetch failed; the site was not marked done",
+                url=target.site.url,
+                country=job.task.country,
+                city=job.task.city,
+                field=job.task.field,
+                task_key=job.task.task_key,
+            )
+            return
 
         if outcome.kind in ("gateway_failed", "gateway_empty"):
             if crawl_resume is not None:
@@ -1279,20 +1329,26 @@ def run_bulk(
             flush=True,
         )
 
-    run_pipelined(
-        enumerate(crawl_iter, start=1),
-        prepare=prepare_target,
-        work=lambda job: _crawl_target(
-            job,
-            contact_type=contact_type,
-            max_conferences=max_conferences,
-            skip_log=skip_log,
-            buffered=crawl_workers > 1,
-        ),
-        finish=finish_target,
-        workers=crawl_workers,
-        group_of=lambda item: registrable_host(item[1].site.url) or None,
-    )
+    guard = NetworkGuard()
+    try:
+        run_pipelined(
+            enumerate(crawl_iter, start=1),
+            prepare=prepare_target,
+            work=lambda job: _crawl_target_guarded(
+                job,
+                guard=guard,
+                contact_type=contact_type,
+                max_conferences=max_conferences,
+                skip_log=skip_log,
+                buffered=crawl_workers > 1,
+            ),
+            finish=finish_target,
+            workers=crawl_workers,
+            group_of=lambda item: registrable_host(item[1].site.url) or None,
+        )
+    finally:
+        # Lets a worker that is waiting for the network exit after Ctrl-C or an error.
+        guard.close()
 
     if crawl_resume is not None:
         write_workbook_from_journal(journal_paths, output_path)
@@ -1300,6 +1356,12 @@ def run_bulk(
         write_workbook(output_path, state["conferences"], state["leads"])
     for line in skip_log.summary_lines():
         print(line, flush=True)
+    if unreachable_total:
+        print(
+            f"\n{unreachable_total} site(s) could not be fetched and were left pending. "
+            f"Run again with resume to retry them.",
+            flush=True,
+        )
     print(f"\nDone. Results: {output_path}", flush=True)
     print(f"Raw links: {links_path}", flush=True)
     print(f"Deduped links: {deduped_path}", flush=True)

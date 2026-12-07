@@ -369,14 +369,14 @@ def _event_keywords_for_params(params: SearchParams) -> list[str]:
     return event_keywords_for_region(params.region, params.custom_region)
 
 
-def _probe_start_and_root(site: SelectedSite) -> list[CrawledPage]:
+def _probe_start_and_root(site: SelectedSite, failures: list[str]) -> list[CrawledPage]:
     pages: list[CrawledPage] = []
-    start = probe_page(site.url, conference_url=site.url)
+    start = probe_page(site.url, conference_url=site.url, failures=failures)
     if start is not None:
         pages.append(start)
     root = site_root_url(site.url)
     if root.rstrip("/") != site.url.rstrip("/"):
-        root_page = probe_page(root, conference_url=site.url)
+        root_page = probe_page(root, conference_url=site.url, failures=failures)
         if root_page is not None:
             pages.append(root_page)
     return pages
@@ -444,8 +444,19 @@ def run_crawl_phase(
                 )
                 continue
 
-            probe_pages = _probe_start_and_root(site)
+            fetch_failures: list[str] = []
+            probe_pages = _probe_start_and_root(site, fetch_failures)
             keyword = assess_keyword_gate(probe_pages, event_keywords)
+            if not keyword.passes and fetch_failures:
+                # A page we needed could not be fetched, so this is not a verdict on the site.
+                log.info("Could not fetch %s", ", ".join(fetch_failures))
+                result.unreachable_urls.append(site.url)
+                _emit(
+                    on_progress,
+                    "fetch_failed",
+                    {"message": f"Could not fetch {site.url}", "url": site.url},
+                )
+                continue
             if not keyword.passes:
                 log.info(
                     "Skipping %s — keyword gate failed (%s)",
