@@ -21,7 +21,7 @@ from backend.event_presence import EventPresence, TIME_PRESENCE_BONUS, assess_ev
 from backend.extractor import extract_emails_from_pages
 from backend.geo_filter import apply_geo_scoring
 from backend.lead_ranker import build_leads
-from backend.config import LISTING_MAX_PER_RUN
+from backend import config as _config
 from backend.app_logging import get_logger
 from backend.listing_discovery import expand_sites_via_listings
 from backend.models import (
@@ -186,7 +186,7 @@ def run_pipeline(
         result.listing_discoveries = discoveries
         result.listing_warnings = listing_errors
         result.stats.sites_selected = len(crawl_targets)
-        result.stats.listing_pages_processed = min(len(listing_sources), LISTING_MAX_PER_RUN)
+        result.stats.listing_pages_processed = min(len(listing_sources), _config.LISTING_MAX_PER_RUN)
         result.stats.official_urls_from_listings = len(discoveries)
 
         if not crawl_targets:
@@ -326,7 +326,7 @@ def run_discovery(
         result.listing_discoveries = discoveries
         result.listing_warnings = listing_errors
         result.stats.sites_selected = len(crawl_targets)
-        result.stats.listing_pages_processed = min(len(listing_sources), LISTING_MAX_PER_RUN)
+        result.stats.listing_pages_processed = min(len(listing_sources), _config.LISTING_MAX_PER_RUN)
         result.stats.official_urls_from_listings = len(discoveries)
 
         if not crawl_targets:

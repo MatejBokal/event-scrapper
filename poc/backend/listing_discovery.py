@@ -9,10 +9,10 @@ from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup
 
+from backend import config as _config
 from backend.config import (
     CONFERENCE_KEYWORDS,
     GATEWAY_PAGE_TIMEOUT_SECONDS,
-    LISTING_MAX_PER_RUN,
     OFFICIAL_LINKS_PER_LISTING,
 )
 from backend.crawler import _open_playwright_session, fetch_gateway_page, fetch_single_page
@@ -334,7 +334,7 @@ def expand_sites_via_listings(
     playwright = _open_playwright_session()
     try:
         for gateway in listing_sources:
-            if gateways_processed >= LISTING_MAX_PER_RUN:
+            if gateways_processed >= _config.LISTING_MAX_PER_RUN:
                 break
             gateways_processed += 1
 

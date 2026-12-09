@@ -62,7 +62,11 @@ def _apply_query_mode(settings: dict[str, Any]) -> None:
 
     qb.EXHAUSTIVE_QUERIES = get_query_mode(settings) == "exhaustive"
     extra = settings.get("search", {}).get("extra_event_synonyms", {})
-    qb.EXTRA_EVENT_SYNONYMS = {str(k): list(v) for k, v in extra.items()} if extra else {}
+    # Update in place: backend.event_keywords holds a reference to this same dict, so rebinding
+    # it would leave the keyword gate without the extras.
+    qb.EXTRA_EVENT_SYNONYMS.clear()
+    if extra:
+        qb.EXTRA_EVENT_SYNONYMS.update({str(k): list(v) for k, v in extra.items()})
     organizer = settings.get("search", {}).get("include_organizer_queries")
     if organizer is not None:
         qb.INCLUDE_ORGANIZER_QUERIES = bool(organizer)
@@ -112,8 +116,8 @@ def apply_settings(settings: dict[str, Any]) -> None:
     if site_timeout is not None:
         config.SITE_CRAWL_TIMEOUT_SECONDS = max(30, int(site_timeout))
 
-    if not extraction.get("use_llm", False):
-        config.is_llm_extraction_enabled = lambda: False  # type: ignore[method-assign]
+    # False forces LLM extraction off; True leaves the environment (API key, EXTRACTION_USE_LLM) in charge.
+    config.set_llm_extraction_override(None if extraction.get("use_llm", False) else False)
 
     _apply_months_mode(settings)
     _apply_query_mode(settings)

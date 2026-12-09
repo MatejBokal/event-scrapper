@@ -15,16 +15,13 @@ import trafilatura
 from bs4 import BeautifulSoup
 
 from backend import fetch_errors
+from backend import config as _config
 from backend.config import (
     JS_FRAMEWORK_MARKERS,
     GATEWAY_PAGE_TIMEOUT_SECONDS,
-    MAX_CRAWL_DEPTH,
-    MAX_PAGES_PER_SITE,
     MIN_PAGE_TEXT_LENGTH,
     PREFERRED_PATH_KEYWORDS,
-    REQUEST_DELAY_SECONDS,
     ROBOTS_TIMEOUT_SECONDS,
-    SITE_CRAWL_TIMEOUT_SECONDS,
     USER_AGENT,
 )
 from backend.models import CrawledPage, CrawlSiteResult, SelectedSite
@@ -307,7 +304,7 @@ def fetch_gateway_page(url: str) -> tuple[str, str]:
 
 
 def crawl_site(site: SelectedSite) -> CrawlSiteResult:
-    timeout = max(30, int(SITE_CRAWL_TIMEOUT_SECONDS))
+    timeout = max(30, int(_config.SITE_CRAWL_TIMEOUT_SECONDS))
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     future = executor.submit(_crawl_site_impl, site)
     try:
@@ -336,7 +333,7 @@ def _crawl_site_impl(site: SelectedSite) -> CrawlSiteResult:
 
     playwright = None
     try:
-        while queue and len(pages) < MAX_PAGES_PER_SITE:
+        while queue and len(pages) < _config.MAX_PAGES_PER_SITE:
             url, depth = queue.popleft()
             if url in visited:
                 continue
@@ -345,7 +342,7 @@ def _crawl_site_impl(site: SelectedSite) -> CrawlSiteResult:
             if not _can_fetch(robots, url):
                 continue
 
-            time.sleep(REQUEST_DELAY_SECONDS)
+            time.sleep(_config.REQUEST_DELAY_SECONDS)
 
             try:
                 if playwright is None and (
@@ -389,7 +386,7 @@ def _crawl_site_impl(site: SelectedSite) -> CrawlSiteResult:
                 )
             )
 
-            if depth < MAX_CRAWL_DEPTH:
+            if depth < _config.MAX_CRAWL_DEPTH:
                 for link in _discover_links(html, final_url):
                     if link not in visited:
                         queue.append((link, depth + 1))

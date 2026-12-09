@@ -21,6 +21,11 @@ from backend.app_logging import setup_logging  # noqa: E402
 
 setup_logging()
 
+# MAX_QUERIES, RESULTS_PER_QUERY, MAX_PAGES_PER_SITE, MAX_CRAWL_DEPTH, REQUEST_DELAY_SECONDS,
+# SITE_CRAWL_TIMEOUT_SECONDS and LISTING_MAX_PER_RUN are overridden from listgen/settings.json.
+# Read them as `config.NAME` where they are used, never `from backend.config import NAME`:
+# that copies the value at import time, before settings are applied, and the setting is silently
+# ignored (scripts/test_settings_apply.py fails if anyone does it again).
 MAX_QUERIES = 30
 RESULTS_PER_QUERY = 15
 MAX_CONFERENCE_SITES = 10
@@ -256,7 +261,20 @@ def get_llm_max_pages_per_site() -> int:
     return max(1, value)
 
 
+# Set by listgen from settings.json. A switch inside the function (not a replaced function)
+# because other modules did `from backend.config import is_llm_extraction_enabled` and would
+# keep calling the original.
+_LLM_EXTRACTION_OVERRIDE: bool | None = None
+
+
+def set_llm_extraction_override(value: bool | None) -> None:
+    global _LLM_EXTRACTION_OVERRIDE
+    _LLM_EXTRACTION_OVERRIDE = value
+
+
 def is_llm_extraction_enabled() -> bool:
+    if _LLM_EXTRACTION_OVERRIDE is not None:
+        return _LLM_EXTRACTION_OVERRIDE
     if not get_perplexity_api_key():
         return False
     flag = os.environ.get("EXTRACTION_USE_LLM", "").strip().lower()

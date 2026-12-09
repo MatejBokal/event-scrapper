@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from backend.config import MAX_QUERIES
+from backend import config as _config
 from backend.models import SearchParams
 from backend.regions import RegionProfile, get_field_terms, get_region_profile
 
@@ -392,7 +392,7 @@ def build_queries(params: SearchParams) -> list[str]:
         combined = _build_queries_exhaustive(
             profile, field_terms, locations, params.selected_months, year
         )
-        return _dedupe(combined)[:MAX_QUERIES]
+        return _dedupe(combined)[: _config.MAX_QUERIES]
 
     sampled_months = _sample_query_months(params.selected_months)
     month_queries = _build_month_queries(profile, field_terms, locations, sampled_months)
@@ -418,4 +418,4 @@ def build_queries(params: SearchParams) -> list[str]:
         )
 
     combined = month_queries + base_queries
-    return _dedupe(combined)[:MAX_QUERIES]
+    return _dedupe(combined)[: _config.MAX_QUERIES]

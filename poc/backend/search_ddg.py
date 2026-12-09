@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import time
 
+from backend import config as _config
 from backend.config import (
-    REQUEST_DELAY_SECONDS,
-    RESULTS_PER_QUERY,
     SEARCH_BACKENDS,
     SEARCH_BACKENDS_AGGREGATED,
     SEARCH_RETRY_DELAY_SECONDS,
@@ -53,7 +52,7 @@ def _parse_results(results: list[dict], query: str) -> list[SearchHit]:
 def _run_search(ddgs, query: str, search_region: str, backend: str) -> list[SearchHit]:
     results = ddgs.text(
         query,
-        max_results=RESULTS_PER_QUERY,
+        max_results=_config.RESULTS_PER_QUERY,
         backend=backend,
         region=search_region,
     )
@@ -104,7 +103,7 @@ def search_queries(
     with DDGS(timeout=SEARCH_TIMEOUT_SECONDS) as ddgs:
         for query_index, query in enumerate(queries):
             if query_index > 0:
-                time.sleep(REQUEST_DELAY_SECONDS)
+                time.sleep(_config.REQUEST_DELAY_SECONDS)
 
             try:
                 query_hits = _search_one_query(ddgs, query, search_region)
