@@ -53,10 +53,20 @@ JS_FRAMEWORK_MARKERS = (
     "data-server-rendered",
 )
 
-SEARCH_TIMEOUT_SECONDS = 25
-SEARCH_RETRY_DELAY_SECONDS = 2.0
+# Per-request timeout for ONE search engine. A search waits for its slowest engine, so this is
+# also the worst-case cost of a query while an engine is dead (measured: DuckDuckGo from the
+# user's network hangs on connect for ~21 s with the old 25 s setting -> ~24 min per task).
+SEARCH_TIMEOUT_SECONDS = 8
 
-# All ddgs text backends — aggregated on first attempt, then retried individually.
+# Engines that keep failing are paused so they stop slowing every query down; see search_ddg.
+# "error" = timeout / connection failure / block; "empty" = the engine answered with nothing.
+SEARCH_BACKEND_ERROR_THRESHOLD = 3     # consecutive errors before an engine is paused
+SEARCH_BACKEND_EMPTY_THRESHOLD = 10    # consecutive empty answers before an engine is paused
+SEARCH_BACKEND_COOLDOWN_SECONDS = 300  # first pause; doubles each time it fails again, up to...
+SEARCH_BACKEND_COOLDOWN_MAX_SECONDS = 3600
+
+# ddgs text engines to query, all at once, one request each. Engines the installed ddgs has
+# disabled or removed (e.g. "bing" in ddgs 9.x) are skipped at run time.
 SEARCH_BACKENDS: list[str] = [
     "duckduckgo",
     "bing",
@@ -66,7 +76,6 @@ SEARCH_BACKENDS: list[str] = [
     "google",
     "yandex",
 ]
-SEARCH_BACKENDS_AGGREGATED = ",".join(SEARCH_BACKENDS)
 
 USER_AGENT = (
     "Mozilla/5.0 (compatible; ConferenceContactPoC/1.1; +local-dev)"
