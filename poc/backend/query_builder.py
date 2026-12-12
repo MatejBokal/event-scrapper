@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from backend import config as _config
 from backend.models import SearchParams
-from backend.regions import RegionProfile, get_field_terms, get_region_profile
+from backend.regions import RegionProfile, get_field_term, get_region_profile
 
 MONTH_QUERY_SAMPLE_SIZE = 3
 MONTH_QUERY_SLOTS = 6
@@ -13,6 +13,10 @@ MONTH_QUERY_SLOTS = 6
 EXHAUSTIVE_QUERIES = False
 EXTRA_EVENT_SYNONYMS: dict[str, list[str]] = {}
 INCLUDE_ORGANIZER_QUERIES = True
+# Native-language queries use the native field word ("Gesundheit konferenz ...") and, with this on,
+# also the field as typed ("Healthcare konferenz ..."): German pages often use the English field
+# word, and the two spellings return mostly different pages (about 40% shared in a live test).
+ENGLISH_FIELD_WORD_IN_NATIVE_QUERIES = True
 
 
 def get_month_query_sample_size() -> int:
@@ -239,12 +243,20 @@ def _month_label(year: int, month: int, lang: str) -> str:
     return f"{names[month - 1]} {year}"
 
 
-def _field_term_for_language(lang: str, field_terms: list[str]) -> str:
-    if lang == "en":
-        return field_terms[0]
-    if len(field_terms) > 1:
-        return field_terms[1]
-    return field_terms[0]
+def _field_terms_for_language(field: str, lang: str) -> list[str]:
+    """The words to search a field with in one language: the native word first, then (when
+    ``ENGLISH_FIELD_WORD_IN_NATIVE_QUERIES`` is on) the field as typed, if that is a different word."""
+    native = get_field_term(field, lang)
+    terms = [native]
+    typed = field.strip()
+    if (
+        lang != "en"
+        and ENGLISH_FIELD_WORD_IN_NATIVE_QUERIES
+        and typed
+        and typed.casefold() != native.casefold()
+    ):
+        terms.append(typed)
+    return terms
 
 
 def _dedupe(queries: list[str]) -> list[str]:
@@ -288,7 +300,7 @@ def _queries_for_language(
 
 def _build_month_queries(
     profile: RegionProfile,
-    field_terms: list[str],
+    field: str,
     locations: list[str],
     sampled_months: list[tuple[int, int]],
 ) -> list[str]:
@@ -305,7 +317,7 @@ def _build_month_queries(
 
     for year, month_num in sampled_months:
         for lang in languages:
-            field_term = _field_term_for_language(lang, field_terms)
+            field_term = get_field_term(field, lang)
             synonyms = profile.event_synonyms.get(lang, profile.event_synonyms["en"])
             month_label = _month_label(year, month_num, lang)
 
@@ -324,7 +336,7 @@ def _build_month_queries(
         primary_lang = languages[0]
         suffixes = ORGANIZER_SUFFIXES.get(primary_lang, ORGANIZER_SUFFIXES["en"])
         year, month_num = sampled_months[0]
-        field_term = _field_term_for_language(primary_lang, field_terms)
+        field_term = get_field_term(field, primary_lang)
         month_label = _month_label(year, month_num, primary_lang)
         queries.append(
             f"{field_term} {suffixes[0]} {cities[0]} {month_label}".strip()
@@ -348,7 +360,7 @@ def _synonyms_for_language(profile: RegionProfile, lang: str) -> tuple[str, ...]
 
 def _build_queries_exhaustive(
     profile: RegionProfile,
-    field_terms: list[str],
+    field: str,
     locations: list[str],
     selected_months: tuple[str, ...],
     year: str,
@@ -358,30 +370,30 @@ def _build_queries_exhaustive(
     months = _months_from_selection(selected_months)
 
     for lang in profile.languages:
-        field_term = _field_term_for_language(lang, field_terms)
         synonyms = _synonyms_for_language(profile, lang)
         suffixes = ORGANIZER_SUFFIXES.get(lang, ORGANIZER_SUFFIXES["en"])
 
-        for location in locations:
-            for year_num, month_num in months:
-                month_label = _month_label(year_num, month_num, lang)
-                for synonym in synonyms:
-                    queries.append(f"{field_term} {synonym} {location} {month_label}".strip())
-                if INCLUDE_ORGANIZER_QUERIES and suffixes:
-                    queries.append(f"{field_term} {suffixes[0]} {location} {month_label}".strip())
+        for field_term in _field_terms_for_language(field, lang):
+            for location in locations:
+                for year_num, month_num in months:
+                    month_label = _month_label(year_num, month_num, lang)
+                    for synonym in synonyms:
+                        queries.append(f"{field_term} {synonym} {location} {month_label}".strip())
+                    if INCLUDE_ORGANIZER_QUERIES and suffixes:
+                        queries.append(f"{field_term} {suffixes[0]} {location} {month_label}".strip())
 
-            if year:
-                for synonym in synonyms:
-                    queries.append(f"{field_term} {synonym} {location} {year}".strip())
-                if INCLUDE_ORGANIZER_QUERIES and suffixes:
-                    queries.append(f"{field_term} {suffixes[0]} {location} {year}".strip())
+                if year:
+                    for synonym in synonyms:
+                        queries.append(f"{field_term} {synonym} {location} {year}".strip())
+                    if INCLUDE_ORGANIZER_QUERIES and suffixes:
+                        queries.append(f"{field_term} {suffixes[0]} {location} {year}".strip())
 
     return queries
 
 
 def build_queries(params: SearchParams) -> list[str]:
     profile = get_region_profile(params.region, params.custom_region)
-    field_terms = get_field_terms(params.field, profile)
+    field = params.field.strip()
     year = _year_from_selection(params.selected_months)
     if params.target_city.strip():
         locations = [params.target_city.strip()]
@@ -390,19 +402,20 @@ def build_queries(params: SearchParams) -> list[str]:
 
     if EXHAUSTIVE_QUERIES:
         combined = _build_queries_exhaustive(
-            profile, field_terms, locations, params.selected_months, year
+            profile, field, locations, params.selected_months, year
         )
         return _dedupe(combined)[: _config.MAX_QUERIES]
 
     sampled_months = _sample_query_months(params.selected_months)
-    month_queries = _build_month_queries(profile, field_terms, locations, sampled_months)
+    month_queries = _build_month_queries(profile, field, locations, sampled_months)
 
     per_language: dict[str, list[str]] = {}
     for lang in profile.languages:
-        field_term = _field_term_for_language(lang, field_terms)
-        per_language[lang] = _queries_for_language(
-            lang, profile, field_term, locations, year
-        )
+        per_language[lang] = [
+            query
+            for field_term in _field_terms_for_language(field, lang)
+            for query in _queries_for_language(lang, profile, field_term, locations, year)
+        ]
 
     base_queries: list[str] = []
     max_len = max((len(items) for items in per_language.values()), default=0)

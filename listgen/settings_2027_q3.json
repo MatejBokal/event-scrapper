@@ -55,6 +55,7 @@
     "results_per_query": 50,
     "request_delay_seconds": 1.5,
     "include_organizer_queries": true,
+    "english_field_word_in_native_queries": true,
     "extra_event_synonyms": {
       "en": [
         "meeting",

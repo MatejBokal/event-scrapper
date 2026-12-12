@@ -70,6 +70,8 @@ def _apply_query_mode(settings: dict[str, Any]) -> None:
     organizer = settings.get("search", {}).get("include_organizer_queries")
     if organizer is not None:
         qb.INCLUDE_ORGANIZER_QUERIES = bool(organizer)
+    english_word = settings.get("search", {}).get("english_field_word_in_native_queries")
+    qb.ENGLISH_FIELD_WORD_IN_NATIVE_QUERIES = True if english_word is None else bool(english_word)
 
 
 def month_batches(settings: dict[str, Any]) -> list[tuple[tuple[str, ...], str]]:

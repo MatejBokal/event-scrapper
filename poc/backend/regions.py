@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 
@@ -56,6 +57,20 @@ FIELD_TRANSLATIONS: dict[str, dict[str, str]] = {
         "de": "künstliche Intelligenz",
         "fr": "intelligence artificielle",
     },
+    # German only for now: a field without a word for a language is searched with the field as
+    # typed (see get_field_term), which is what these fields did in every language before.
+    "finance": {"en": "finance", "de": "Finanzen"},
+    "technology": {"en": "technology", "de": "Technologie"},
+    "cancer": {"en": "cancer", "de": "Krebs"},
+    "bioinformatics": {"en": "bioinformatics", "de": "Bioinformatik"},
+    "engineering": {"en": "engineering", "de": "Ingenieurwesen"},
+}
+
+# Other ways of writing a field that should use the same words.
+FIELD_ALIASES: dict[str, str] = {
+    "health": "healthcare",
+    "pharmaceutical": "pharmaceuticals",
+    "cyber security": "cybersecurity",
 }
 
 _EN_EVENTS = (
@@ -588,16 +603,44 @@ def get_region_profile(region: str, custom_region: str = "") -> RegionProfile:
     return REGION_PROFILES.get(region, build_custom_profile(region))
 
 
-def get_field_terms(field: str, profile: RegionProfile) -> list[str]:
-    normalized = field.strip().lower()
-    terms: list[str] = [field.strip()]
+def _field_words(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9äöüß]+", text.lower())
 
-    for key, translations in FIELD_TRANSLATIONS.items():
-        if key in normalized or normalized in key:
-            for lang in profile.languages:
-                translated = translations.get(lang)
-                if translated and translated not in terms:
-                    terms.append(translated)
-            break
 
-    return terms
+def _translations_for_field(field: str) -> dict[str, str] | None:
+    """The word list for a field name: an exact match, else the longest known field whose words
+    all appear as whole words in it ("Digital Healthcare" -> healthcare).
+
+    Matching on whole words, not substrings: the old substring test matched "IT" inside
+    "security" and gave the IT field the security words.
+    """
+    words = _field_words(field)
+    if not words:
+        return None
+    normalized = " ".join(words)
+    normalized = FIELD_ALIASES.get(normalized, normalized)
+    if normalized in FIELD_TRANSLATIONS:
+        return FIELD_TRANSLATIONS[normalized]
+
+    present = set(words)
+    best_key = ""
+    best_score = (0, 0)
+    for key in FIELD_TRANSLATIONS:
+        key_words = _field_words(key)
+        if key_words and set(key_words) <= present:
+            score = (len(key_words), len(key))
+            if score > best_score:
+                best_key, best_score = key, score
+    return FIELD_TRANSLATIONS[best_key] if best_key else None
+
+
+def get_field_term(field: str, lang: str) -> str:
+    """The word for a field in one language; the field as typed if there is none.
+
+    English always uses the field as typed (the field list is written in English).
+    """
+    typed = field.strip()
+    if lang == "en":
+        return typed
+    translations = _translations_for_field(typed)
+    return (translations or {}).get(lang) or typed
