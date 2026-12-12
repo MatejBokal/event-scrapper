@@ -1345,6 +1345,7 @@ def run_bulk(
             finish=finish_target,
             workers=crawl_workers,
             group_of=lambda item: registrable_host(item[1].site.url) or None,
+            describe=lambda job: job.target.site.url,
         )
     finally:
         # Lets a worker that is waiting for the network exit after Ctrl-C or an error.

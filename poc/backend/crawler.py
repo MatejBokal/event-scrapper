@@ -263,6 +263,37 @@ def fetch_single_page(
             active_playwright.close()
 
 
+class ProbeTimeout(requests.Timeout):
+    """A page fetch ran past its overall deadline although no single read timed out."""
+
+
+def _fetch_single_page_with_deadline(url: str) -> tuple[str, str]:
+    """``fetch_single_page`` with a hard overall limit (``PROBE_PAGE_TIMEOUT_SECONDS``).
+
+    Runs the fetch on a daemon thread and stops waiting for it at the limit. The thread cannot
+    be killed, but being a daemon it never keeps the process from exiting.
+    """
+    seconds = max(5, float(_config.PROBE_PAGE_TIMEOUT_SECONDS))
+    box: dict[str, object] = {}
+
+    def run() -> None:
+        try:
+            box["value"] = fetch_single_page(url)
+        except BaseException as exc:  # noqa: BLE001 - handed to the caller below
+            box["error"] = exc
+
+    thread = threading.Thread(target=run, daemon=True, name="probe-fetch")
+    thread.start()
+    thread.join(seconds)
+    if thread.is_alive():
+        exc = ProbeTimeout(f"fetching {url} took longer than {seconds:g}s")
+        fetch_errors.note(exc)
+        raise exc
+    if "error" in box:
+        raise box["error"]  # type: ignore[misc]
+    return box["value"]  # type: ignore[return-value]
+
+
 def probe_page(
     url: str,
     *,
@@ -272,10 +303,11 @@ def probe_page(
     """Fetch one page into a CrawledPage for keyword/presence probes. Returns None on failure.
 
     ``failures`` collects URLs whose fetch failed in a way that may succeed later, so the
-    caller can tell them apart from pages that really are empty or missing.
+    caller can tell them apart from pages that really are empty or missing. A page that does
+    not finish within ``PROBE_PAGE_TIMEOUT_SECONDS`` counts as such a failure.
     """
     try:
-        final_url, html = fetch_single_page(url)
+        final_url, html = _fetch_single_page_with_deadline(url)
     except Exception as exc:
         if failures is not None and fetch_errors.is_retryable(exc):
             failures.append(url)

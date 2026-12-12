@@ -34,6 +34,10 @@ MAX_CRAWL_DEPTH = 2
 REQUEST_DELAY_SECONDS = 1.5
 SITE_CRAWL_TIMEOUT_SECONDS = 120
 ROBOTS_TIMEOUT_SECONDS = 10
+# Hard limit for the start-page / root-page probe fetches that run before a site is crawled (keyword
+# gate). The per-read timeout of `requests` never fires on a server that keeps sending a trickle of
+# bytes, and the 180 s site timeout only wraps the crawl itself: one such page held a run for 6 h.
+PROBE_PAGE_TIMEOUT_SECONDS = 60
 EVIDENCE_SNIPPET_CHARS = 200
 MIN_PAGE_TEXT_LENGTH = 100
 MIN_URL_SCORE = 8

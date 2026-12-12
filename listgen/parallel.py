@@ -20,6 +20,7 @@ earlier one has been finished, so it sees the same state a serial run would.
 from __future__ import annotations
 
 import concurrent.futures as cf
+import time
 from collections import deque
 from typing import Any, Callable, Hashable, Iterable, TypeVar
 
@@ -31,6 +32,9 @@ MAX_WORKERS = 8
 # How many same-group items may wait for their group to free up before we stop reading
 # ahead. They are tiny (a queue record each); the cap only bounds a pathological queue.
 _MAX_DEFERRED = 256
+# A job in flight this long is named in the log (and again every further interval), so a stuck
+# site is visible instead of silently holding the end of a run.
+STALL_REPORT_SECONDS = 600.0
 
 
 def run_pipelined(
@@ -42,6 +46,8 @@ def run_pipelined(
     workers: int = 1,
     group_of: Callable[[Item], Hashable | None] | None = None,
     log: Callable[[str], None] = print,
+    describe: Callable[[Job], str] | None = None,
+    stall_report_seconds: float = STALL_REPORT_SECONDS,
 ) -> None:
     """Process ``items`` with up to ``workers`` ``work`` calls in flight.
 
@@ -62,6 +68,23 @@ def run_pipelined(
     in_flight: dict[cf.Future[Any], tuple[int, Job, Hashable | None]] = {}
     busy: set[Hashable] = set()
     sequence = 0
+    started: dict[cf.Future[Any], float] = {}
+    reported_at_age: dict[cf.Future[Any], float] = {}
+
+    def report_slow_jobs() -> None:
+        now = time.monotonic()
+        for future, (_seq, job, _key) in in_flight.items():
+            if future.done():
+                continue
+            age = now - started[future]
+            if age >= stall_report_seconds and age - reported_at_age.get(future, 0.0) >= stall_report_seconds:
+                reported_at_age[future] = age
+                what = describe(job) if describe is not None else "a site"
+                log(
+                    f"Still waiting for {what} after {age / 60:.0f} min "
+                    f"({len(in_flight)} site(s) in flight). Ctrl-C is safe: unfinished sites "
+                    f"are crawled again on resume."
+                )
 
     def group(item: Item) -> Hashable | None:
         return group_of(item) if group_of is not None else None
@@ -99,15 +122,22 @@ def run_pipelined(
                 if key is not None:
                     busy.add(key)
                 sequence += 1
-                in_flight[executor.submit(work, job)] = (sequence, job, key)
+                future = executor.submit(work, job)
+                in_flight[future] = (sequence, job, key)
+                started[future] = time.monotonic()
 
             if not in_flight:
                 break
 
-            done, _pending = cf.wait(in_flight, return_when=cf.FIRST_COMPLETED)
+            done, _pending = cf.wait(
+                in_flight, timeout=stall_report_seconds, return_when=cf.FIRST_COMPLETED
+            )
+            report_slow_jobs()
             # Apply in dispatch order so simultaneous completions are deterministic.
             for future in sorted(done, key=lambda f: in_flight[f][0]):
                 _seq, job, key = in_flight.pop(future)
+                started.pop(future, None)
+                reported_at_age.pop(future, None)
                 if key is not None:
                     busy.discard(key)
                 finish(job, future.result())
